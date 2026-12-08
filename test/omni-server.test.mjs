@@ -586,7 +586,8 @@ test('OmniServer /sandbox/ enforces strict opaque-origin CSP on .html/.htm and /
   });
   const info = await server.start();
 
-  const expectedSandboxCsp = "sandbox allow-scripts; connect-src 'none'; form-action 'none'; navigate-to 'none'";
+  const expectedSandboxCsp =
+    "sandbox; default-src 'none'; script-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; navigate-to 'none'";
   for (const targetFile of [htmlFile, htmFile]) {
     const initRes = await httpGetRaw(
       `${info.baseUrl}/sandbox-init?token=${info.token}&path=${encodeURIComponent(targetFile)}`
@@ -595,8 +596,13 @@ test('OmniServer /sandbox/ enforces strict opaque-origin CSP on .html/.htm and /
     const { sandboxUrl } = JSON.parse(initRes.text);
     const sbRes = await httpGetRaw(sandboxUrl);
     assert.equal(sbRes.statusCode, 200);
-    assert.equal(sbRes.headers['content-security-policy'], expectedSandboxCsp);
-    assert.equal(String(sbRes.headers['content-security-policy']).includes("default-src 'none'"), false);
+    const sbCsp = String(sbRes.headers['content-security-policy'] || '');
+    assert.equal(sbCsp, expectedSandboxCsp);
+    assert.equal(sbCsp.includes('allow-scripts'), false);
+    assert.equal(sbCsp.includes("script-src 'none'"), true);
+    assert.equal(sbCsp.includes("default-src 'none'"), true);
+    assert.equal(sbCsp.includes("img-src 'self' data: blob:"), true);
+    assert.equal(/\bhttps?:/i.test(sbCsp), false);
   }
 
   // Relative CSS inside /sandbox/ remains readable without breaking styling

@@ -152,8 +152,8 @@ function makeBinResponse(buf, status = 200) {
   };
 }
 
-test('DLC_MANIFEST_URL constant & getThemeManifest builtin classic + installed theme + unknown fallback', () => {
-  assert.equal(DLC_MANIFEST_URL, 'https://rmvdesi.github.io/obsidian-prism/dlc/manifest.json');
+test('DLC_MANIFEST_URL is empty offline & getThemeManifest builtin classic + installed theme + unknown fallback', () => {
+  assert.equal(DLC_MANIFEST_URL, '');
 
   const tmpBase = makeTempDir('prism-dlc-theme-');
   try {
@@ -284,7 +284,7 @@ test('Pure Node ZIP parser blocks Zip-Slip, symlink entries, 64 MiB limit, and e
   assert.equal(gplBad.error, 'gpl3_license_required');
 });
 
-test('installRemotePack enforces HTTPS + SHA-256 verification (0 disk write on mismatch) and atomic extract on match', async () => {
+test('installRemotePack fails closed offline (0 network, 0 disk write) while importOfflineZip enforces SHA-256 verification and atomic extract', async () => {
   const tmpBase = makeTempDir('prism-dlc-remote-');
   try {
     const manifest = {
@@ -305,44 +305,32 @@ test('installRemotePack enforces HTTPS + SHA-256 verification (0 disk write on m
     const wrongSha = '0'.repeat(64);
     const packUrl = 'https://rmvdesi.github.io/obsidian-prism/dlc/neon-pack-1.0.1.zip';
 
-    const mockDns = async () => [{ address: '185.199.108.153', family: 4 }];
-    const mockFetch = async (url) => {
-      if (url === DLC_MANIFEST_URL) {
-        return makeJsonResponse({
-          packs: [{ id: 'neon-pack', name: 'Neon Pack', version: '1.0.1', url: packUrl, sha256: wrongSha }],
-        });
-      }
-      if (url === packUrl) return makeBinResponse(zipBuf);
-      return makeJsonResponse({ error: 'not_found' }, 404);
+    let fetchCalls = 0;
+    const mockFetch = async () => {
+      fetchCalls += 1;
+      return makeBinResponse(zipBuf);
     };
 
-    // 1) SHA-256 校验失败：严格零落盘
-    const failRes = await installRemotePack('neon-pack', {
-      baseDir: tmpBase,
-      fetchFn: mockFetch,
-      dnsLookup: mockDns,
-    });
-    assert.equal(failRes.ok, false);
-    assert.equal(failRes.error, 'sha256_mismatch');
-    assert.equal(fs.existsSync(path.join(tmpBase, 'dlc', 'neon-pack')), false, 'SHA-256 mismatch must leave 0 files on disk');
-
-    // 2) DNS 重绑定/SSRF 私有 IP 拦截
-    const ssrfRes = await installRemotePack('neon-pack', {
+    // 1) Remote install is unconditionally disabled offline (0 network, 0 disk writes)
+    const remoteRes = await installRemotePack('neon-pack', {
       baseDir: tmpBase,
       packMeta: { id: 'neon-pack', url: packUrl, sha256: validSha },
       fetchFn: mockFetch,
-      dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
     });
-    assert.equal(ssrfRes.ok, false);
+    assert.equal(remoteRes.ok, false);
+    assert.equal(remoteRes.error, 'remote_dlc_disabled_offline');
+    assert.equal(fetchCalls, 0);
     assert.equal(fs.existsSync(path.join(tmpBase, 'dlc', 'neon-pack')), false);
 
-    // 3) SHA-256 完全匹配：原子解压落盘成功
-    const okRes = await installRemotePack('neon-pack', {
-      baseDir: tmpBase,
-      packMeta: { id: 'neon-pack', url: packUrl, sha256: validSha },
-      fetchFn: mockFetch,
-      dnsLookup: mockDns,
-    });
+    // 2) Local offline ZIP enforces SHA-256 mismatch (0 disk writes) and atomic extract on match
+    const zipPath = path.join(tmpBase, 'neon-pack.zip');
+    fs.writeFileSync(zipPath, zipBuf);
+    const badShaRes = importOfflineZip(zipPath, { baseDir: tmpBase, expectedSha256: wrongSha });
+    assert.equal(badShaRes.ok, false);
+    assert.equal(badShaRes.error, 'sha256_mismatch');
+    assert.equal(fs.existsSync(path.join(tmpBase, 'dlc', 'neon-pack')), false);
+
+    const okRes = importOfflineZip(zipPath, { baseDir: tmpBase, expectedSha256: validSha });
     assert.equal(okRes.ok, true);
     assert.equal(okRes.id, 'neon-pack');
     assert.equal(fs.existsSync(path.join(tmpBase, 'dlc', 'neon-pack', 'assets', 'palette.json')), true);
@@ -351,7 +339,7 @@ test('installRemotePack enforces HTTPS + SHA-256 verification (0 disk write on m
   }
 });
 
-test('getDlcState showDownloadableContent=false (0 network, keeps installed & uninstallable), offline silent fallback & uninstallPack freedBytes', async () => {
+test('getDlcState stays strictly offline (0 network, keeps installed & uninstallable) & uninstallPack freedBytes', async () => {
   const tmpBase = makeTempDir('prism-dlc-state-');
   try {
     const contentData = 'A'.repeat(4096);
@@ -374,7 +362,7 @@ test('getDlcState showDownloadableContent=false (0 network, keeps installed & un
     fs.writeFileSync(zipPath, zipBuf);
     assert.equal(importOfflineZip(zipPath, { baseDir: tmpBase }).ok, true);
 
-    // 1) showDownloadableContent === false：严格 0 联网，但保留已安装 DLC 且支持卸载
+    // 1) showDownloadableContent === false：严格 0 联网，保留已安装 DLC 且支持卸载
     let fetchCalls = 0;
     const hiddenState = await getDlcState({
       showDownloadableContent: false,
@@ -384,25 +372,29 @@ test('getDlcState showDownloadableContent=false (0 network, keeps installed & un
         throw new Error('must_not_fetch_when_disabled');
       },
     });
-    assert.equal(fetchCalls, 0, 'Must perform 0 network requests when showDownloadableContent=false');
+    assert.equal(fetchCalls, 0, 'Must perform 0 network requests');
     assert.equal(hiddenState.ok, true);
-    assert.equal(hiddenState.offline, false);
+    assert.equal(hiddenState.offline, true);
+    assert.equal(hiddenState.remoteFetched, false);
+    assert.equal(hiddenState.showDownloadableContent, false);
     assert.equal(hiddenState.installed.length, 1);
-    assert.equal(hiddenState.packs.length, 1);
     assert.equal(hiddenState.installed[0].id, 'crystal-pack');
     assert.equal(hiddenState.installed[0].removable, true);
+    assert.ok(hiddenState.packs.some((p) => p.id === 'crystal-pack' && p.installed === true));
 
-    // 2) 断网/请求异常静默返回 { ok: true, offline: true, packs, installed }（包含本地离线内置 DLC wallpaper-scene-engine），0 抛异常
+    // 2) Even with showDownloadableContent: true, offline fork makes 0 network calls and includes builtin offline catalog entries
     const offlineState = await getDlcState({
       showDownloadableContent: true,
       baseDir: tmpBase,
-      dnsLookup: async () => [{ address: '185.199.108.153', family: 4 }],
       fetchFn: async () => {
+        fetchCalls += 1;
         throw new Error('ENETUNREACH');
       },
     });
+    assert.equal(fetchCalls, 0);
     assert.equal(offlineState.ok, true);
     assert.equal(offlineState.offline, true);
+    assert.equal(offlineState.remoteFetched, false);
     assert.equal(offlineState.installed.length, 1);
     assert.equal(offlineState.installed[0].id, 'crystal-pack');
     assert.ok(offlineState.packs.some((p) => p.id === 'crystal-pack' && p.installed === true));
@@ -489,7 +481,7 @@ test('builders-studio.cjs smoothly degrades keyboard3d to standard 2D when 3D as
   }
 });
 
-test('official 3D archive installs via explicit ZIP, hosted catalog, local archive and source checkout', async () => {
+test('official 3D archive installs via explicit local ZIP while remote installPack fails closed offline', async () => {
   const root = makeTempDir('prism-periodic-install-');
   const id = 'periodic-keyboard-3d';
   const pluginDir = path.join(root, 'plugin');
@@ -498,15 +490,14 @@ test('official 3D archive installs via explicit ZIP, hosted catalog, local archi
   const built = buildPeriodic3dZip({ rootDir: ROOT_DIR, outDir });
   const zip = fs.readFileSync(built.zipPath);
   const catalogJson = JSON.parse(fs.readFileSync(built.manifestPath, 'utf8'));
-  const fetchFn = async (url) => url === DLC_MANIFEST_URL ? makeJsonResponse(catalogJson) : makeBinResponse(zip);
-  const missingCatalog = async () => makeJsonResponse({ packs: [] });
-  const offline = async () => { throw new Error('offline'); };
-  const dnsLookup = async () => [{ address: '185.199.108.153', family: 4 }];
-  const dlcOpts = (tag) => ({ dlcDir: path.join(root, tag), pluginDir, dnsLookup });
+  let fetchCalls = 0;
+  const fetchFn = async () => { fetchCalls += 1; return makeBinResponse(zip); };
+  const dlcOpts = (tag) => ({ dlcDir: path.join(root, tag), pluginDir });
   try {
     assert.equal(catalog.estimatedBytes, 1510000);
     assert.equal(catalog.localZipSupported, true);
     assert.equal(built.sha256, makeSha256(zip));
+    assert.equal(built.url, '');
     assert.deepEqual(catalogJson.packs[0].files, built.files);
     assert.equal(built.files.length, 6);
     const explicit = await installPack(id, { ...dlcOpts('explicit'), zipPath: built.zipPath, fetchFn: () => assert.fail('explicit ZIP used network') });
@@ -515,28 +506,15 @@ test('official 3D archive installs via explicit ZIP, hosted catalog, local archi
       assert.equal(makeSha256(fs.readFileSync(path.join(explicit.installDir, file))), explicit.manifest.integrity.files[file]);
     }
     const service = createDlcManagerService(dlcOpts('remote'));
-    assert.equal((await service.installRemotePack(id, { fetchFn })).ok, true);
-    const badCatalog = { packs: [{ ...catalogJson.packs[0], sha256: '0'.repeat(64) }] };
-    const bad = await installPack(id, { ...dlcOpts('bad'), fetchFn: async (url) => url === DLC_MANIFEST_URL ? makeJsonResponse(badCatalog) : makeBinResponse(zip) });
-    assert.equal(bad.error, 'sha256_mismatch');
-    assert.equal(fs.existsSync(path.join(root, 'bad', id)), false);
-    assert.equal((await installPack(id, { ...dlcOpts('prebuilt'), fetchFn: missingCatalog })).ok, true);
-
-    const sourceRoot = path.join(root, 'source');
-    const pickerDir = path.join(sourceRoot, 'vendor', 'periodic-picker');
-    fs.mkdirSync(pickerDir, { recursive: true });
-    fs.writeFileSync(path.join(sourceRoot, '.git'), 'worktree fixture');
-    for (const name of built.files) {
-      fs.copyFileSync(path.join(ROOT_DIR, 'vendor', 'periodic-picker', name), path.join(pickerDir, name));
-    }
-    assert.equal((await installPack(id, { ...dlcOpts('built'), rootDir: sourceRoot, fetchFn: offline })).ok, true);
-    assert.equal(fs.existsSync(path.join(sourceRoot, 'dist')), false);
-
-    fs.unlinkSync(built.zipPath);
-    const unavailable = await installPack(id, { ...dlcOpts('unavailable'), fetchFn: offline });
-    assert.equal(unavailable.code, 'dlc_download_failed');
-    assert.deepEqual(Object.keys(unavailable.humanError), ['what', 'why', 'action']);
-    assert.equal(fs.existsSync(path.join(root, 'unavailable', id)), false);
+    const remoteRes = await service.installRemotePack(id, { fetchFn });
+    assert.equal(remoteRes.ok, false);
+    assert.equal(remoteRes.error, 'remote_dlc_disabled_offline');
+    const noZipRes = await installPack(id, { ...dlcOpts('no-zip'), fetchFn });
+    assert.equal(noZipRes.ok, false);
+    assert.equal(noZipRes.error, 'remote_dlc_disabled_offline');
+    assert.equal(fetchCalls, 0);
+    assert.equal(fs.existsSync(path.join(root, 'remote', id)), false);
+    assert.equal(fs.existsSync(path.join(root, 'no-zip', id)), false);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -711,10 +689,9 @@ test('periodic-keyboard-3d trust root enforces 1.1.0, blocks remoteCatalogVerifi
       assert.equal(builtManifest.integrity.files[name], makeSha256(fs.readFileSync(path.join(ROOT_DIR, 'vendor', 'periodic-picker', name))));
     }
 
-    // 2) installRemotePack still rejects tampered files and old 1.0.0 version (no remoteCatalogVerified bypass)
-    const dnsLookup = async () => [{ address: '185.199.108.153', family: 4 }];
+    // 2) Offline ZIP trust root enforces 1.1.0 + official hashes, while installRemotePack fails closed offline
     const officialPayload = Object.fromEntries(fileNames.map((name) => [name, fs.readFileSync(path.join(ROOT_DIR, 'vendor', 'periodic-picker', name))]));
-    const makeRemoteZip = (version, overrides = {}) => {
+    const makeLocalZip = (version, overrides = {}) => {
       const payload = { ...officialPayload, ...overrides };
       const manifest = {
         id,
@@ -735,49 +712,36 @@ test('periodic-keyboard-3d trust root enforces 1.1.0, blocks remoteCatalogVerifi
       ]);
     };
 
-    const tamperedZip = makeRemoteZip('1.1.0', { 'keyboard-3d-gl.js': Buffer.from('const tampered = 1;') });
-    const tamperedMeta = {
-      id, kind: 'ui-addon', version: '1.1.0',
-      url: 'https://rmvdesi.github.io/obsidian-prism/dlc/periodic-keyboard-3d-tampered.zip',
-      sha256: makeSha256(tamperedZip), sizeBytes: tamperedZip.byteLength,
-    };
-    const tamperedRes = await installRemotePack(id, {
-      dlcDir: path.join(root, 'remote-tamper'),
-      dnsLookup,
-      packMeta: tamperedMeta,
-      fetchFn: async () => makeBinResponse(tamperedZip),
+    const tamperedZipPath = path.join(root, 'periodic-tampered.zip');
+    fs.writeFileSync(tamperedZipPath, makeLocalZip('1.1.0', { 'keyboard-3d-gl.js': Buffer.from('const tampered = 1;') }));
+    const tamperedRes = importOfflineZip(tamperedZipPath, {
+      dlcDir: path.join(root, 'offline-tamper'),
+      remoteCatalogVerified: true,
     });
     assert.equal(tamperedRes.ok, false);
     assert.equal(tamperedRes.code, 'dlc_untrusted_ui_addon');
     assert.equal(tamperedRes.reason, 'untrusted_ui_addon_hash');
 
-    const oldZip = makeRemoteZip('1.0.0');
-    const oldMeta = {
-      id, kind: 'ui-addon', version: '1.0.0',
-      url: 'https://rmvdesi.github.io/obsidian-prism/dlc/periodic-keyboard-3d-v1.0.0.zip',
-      sha256: makeSha256(oldZip), sizeBytes: oldZip.byteLength,
-    };
-    const oldRes = await installRemotePack(id, {
-      dlcDir: path.join(root, 'remote-old'),
-      dnsLookup,
-      packMeta: oldMeta,
-      fetchFn: async () => makeBinResponse(oldZip),
+    const oldZipPath = path.join(root, 'periodic-v100.zip');
+    fs.writeFileSync(oldZipPath, makeLocalZip('1.0.0'));
+    const oldRes = importOfflineZip(oldZipPath, {
+      dlcDir: path.join(root, 'offline-old'),
+      remoteCatalogVerified: true,
     });
     assert.equal(oldRes.ok, false);
     assert.equal(oldRes.code, 'dlc_untrusted_ui_addon');
     assert.equal(oldRes.reason, 'untrusted_ui_addon_version');
 
-    const officialZip = fs.readFileSync(built.zipPath);
-    const officialRemoteRes = await installRemotePack(id, {
-      dlcDir: path.join(root, 'remote-ok'),
-      dnsLookup,
-      packMeta: {
-        id, kind: 'ui-addon', version: '1.1.0',
-        url: built.url, sha256: built.sha256, sizeBytes: built.sizeBytes,
-      },
-      fetchFn: async () => makeBinResponse(officialZip),
+    const officialOfflineRes = importOfflineZip(built.zipPath, { dlcDir: path.join(root, 'offline-ok') });
+    assert.equal(officialOfflineRes.ok, true);
+
+    const remoteBlockedRes = await installRemotePack(id, {
+      dlcDir: path.join(root, 'remote-blocked'),
+      packMeta: { id, kind: 'ui-addon', version: '1.1.0', url: 'https://rmvdesi.github.io/obsidian-prism/dlc/periodic-keyboard-3d-v1.1.0.zip', sha256: built.sha256 },
+      fetchFn: async () => assert.fail('must not fetch remotely offline'),
     });
-    assert.equal(officialRemoteRes.ok, true);
+    assert.equal(remoteBlockedRes.ok, false);
+    assert.equal(remoteBlockedRes.error, 'remote_dlc_disabled_offline');
 
     // 3) builders-studio.cjs rejects old 1.0.0 3D DLC and forged .dlc-meta.json with untrusted hashes -> falls back to standard 2D
     const standardExpr = cdp.buildPeriodicPickerExpression({ ...cfg, periodicModelPicker: 'standard' }, { noDiskCache: true });
@@ -902,7 +866,7 @@ test('buildWallpaperSceneEngineZip builds compliant v1.1.0 engine-dlc archive wi
     assert.equal(built.version, '1.1.0');
     assert.equal(built.protocolVersion, 2);
     assert.deepEqual(built.capabilities, { controlToken: true, bakeDir: true });
-    assert.equal(built.url, 'https://github.com/RMvdesi/obsidian-prism/releases/download/v1.0.9-beta.2/wallpaper-scene-engine-v1.1.0.zip');
+    assert.equal(built.url, '');
     assert.equal(fs.existsSync(built.zipPath), true);
     assert.equal(fs.existsSync(built.manifestPath), true);
 
@@ -1039,11 +1003,12 @@ test('prism-dock-rpc dlc-install stops wallpaper runtime before upgrading wallpa
       ...ctx,
       dlcManagerService: {
         installLocalEngineDlc() { throw new Error('must_not_call_local_when_forceRemote'); },
-        async installRemotePack(id) { remoteCalled = id === 'wallpaper-scene-engine'; return { ok: true, id }; },
+        async installRemotePack() { remoteCalled = true; return { ok: true }; },
       },
     });
-    assert.equal(remoteRes.ok, true);
-    assert.equal(remoteCalled, true);
+    assert.equal(remoteRes.ok, false);
+    assert.equal(remoteRes.error, 'remote_dlc_disabled_offline');
+    assert.equal(remoteCalled, false);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -1060,16 +1025,17 @@ test('periodic-keyboard-3d manifest embeds GPL-3.0 + RMvdesi/prism-periodic-cons
     assert.ok(dlcManifestEntry, 'periodic-keyboard-3d ZIP must contain dlc.manifest.json');
     const parsedInner = JSON.parse(dlcManifestEntry.data.toString('utf8'));
     assert.equal(parsedInner.license, 'GPL-3.0-only');
-    assert.ok(String(parsedInner.upstream || '').includes('RMvdesi/prism-periodic-console'));
-    assert.ok(String(parsedInner.repository || '').includes('RMvdesi/prism-periodic-console'));
+    assert.equal(parsedInner.upstream, '');
+    assert.equal(parsedInner.repository, '');
     assert.ok(String(parsedInner.description || '').includes('RMvdesi/prism-periodic-console'));
 
     const parsedOuter = JSON.parse(fs.readFileSync(built.manifestPath, 'utf8'));
     const packMeta = parsedOuter.packs?.find((p) => p.id === 'periodic-keyboard-3d');
     assert.ok(packMeta, 'outer manifest.json must include periodic-keyboard-3d');
     assert.equal(packMeta.license, 'GPL-3.0-only');
-    assert.ok(String(packMeta.upstream || '').includes('RMvdesi/prism-periodic-console'));
-    assert.ok(String(packMeta.repository || '').includes('RMvdesi/prism-periodic-console'));
+    assert.equal(packMeta.upstream, '');
+    assert.equal(packMeta.repository, '');
+    assert.equal(packMeta.url, '');
   } finally {
     fs.rmSync(tmpOut, { recursive: true, force: true });
   }

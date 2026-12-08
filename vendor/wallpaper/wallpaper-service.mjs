@@ -20,7 +20,7 @@ import {
   cloneMediaPresetsMap, getSmartDefaultPreset, isValidMediaPresetKey, sanitizeMediaPresets,
 } from './media-preset-store.mjs';
 import {
-  createEmptySteamCache, detectSteamLibraries, parseSteamLibraryFoldersVdf,
+  createEmptySteamCache, detectSteamLibraries, filterCachedSteamGallery, parseSteamLibraryFoldersVdf,
   resolveAuthorizedSteamItem, scanSteamWorkshopDir, validateSteamRootPath,
 } from './steam-connector.mjs';
 import { createMediaStreamController } from './media-stream.mjs';
@@ -59,7 +59,19 @@ export function createWallpaperService(opts = {}) {
   const execFileImpl = typeof opts.execFileImpl === 'function' ? opts.execFileImpl : execFile;
   const log = typeof opts.logger === 'function' ? opts.logger : null;
   const fsPromisesImpl = opts.fsPromises || fs.promises;
+  const policyConfigPath = typeof opts.policyConfigPath === 'string' && opts.policyConfigPath.trim()
+    ? path.resolve(opts.policyConfigPath.trim())
+    : '';
+  const managedSidecarRoot = typeof opts.managedSidecarRoot === 'string' && opts.managedSidecarRoot.trim()
+    ? path.resolve(opts.managedSidecarRoot.trim())
+    : (() => {
+      const cand = sidecarDir || baseDir;
+      const tail = cand.replace(/\\/g, '/').toLowerCase().split('/').filter(Boolean).slice(-4).join('/');
+      return tail === '.gemini/antigravity/sidecar_data/obsidian-prism' ? cand : '';
+    })();
   const validateOpts = {
+    ...(policyConfigPath ? { configPath: policyConfigPath } : {}),
+    ...(managedSidecarRoot ? { managedSidecarRoot } : {}),
     ...(opts.extraBlockedDirs ? { extraBlockedDirs: opts.extraBlockedDirs } : {}),
     ...(Number.isFinite(Number(opts.maxImageBytes)) && Number(opts.maxImageBytes) > 0 ? { maxImageBytes: Number(opts.maxImageBytes) } : {}),
     ...(Number.isFinite(Number(opts.maxVideoBytes)) && Number(opts.maxVideoBytes) > 0 ? { maxVideoBytes: Number(opts.maxVideoBytes) } : {}),
@@ -232,12 +244,16 @@ export function createWallpaperService(opts = {}) {
 
   function getSteamSummary() {
     const authorizedRoot = config.steam?.authorizedRoot || '';
-    const m = steamCache.root === authorizedRoot;
+    const filtered = filterCachedSteamGallery(steamCache, authorizedRoot, validateOpts);
+    const scanned = Boolean(steamCache.scannedAt > 0 && filtered.matched && !filtered.blockedRoot);
     return {
-      authorized: Boolean(authorizedRoot), authorizedRoot, filter: config.steam?.filter || 'all',
-      scanned: Boolean(steamCache.scannedAt > 0 && m), scannedAt: steamCache.scannedAt,
-      items: m ? steamCache.items : [],
-      stats: m ? { ...steamCache.stats } : { total: 0, video: 0, scene: 0, web: 0, filtered: 0 },
+      authorized: Boolean(authorizedRoot && !filtered.blockedRoot),
+      authorizedRoot: filtered.blockedRoot ? '' : authorizedRoot,
+      filter: config.steam?.filter || 'all',
+      scanned,
+      scannedAt: scanned ? steamCache.scannedAt : 0,
+      items: filtered.items,
+      stats: filtered.stats,
     };
   }
 

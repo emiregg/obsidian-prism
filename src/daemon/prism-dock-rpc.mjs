@@ -10,6 +10,7 @@ import { executeSceneDlcInstall, executeSceneDlcUninstall, resolveDlcContextOpti
 import { annotateDlcState, handleDockActions, refreshLegacyLlmState, withDockHumanError } from './prism-dock-actions.mjs';
 import { handleCustomCssSettingAction } from './custom-css-loader.mjs';
 import { saveNetworkProxySync } from './network-proxy-store.mjs';
+import { isBlockedPrivatePathSync, isNonLocalOrUncPath } from '../security/path-guard.mjs';
 const require = createRequire(import.meta.url);
 const { DEFAULT_CONFIG } = require('../config/schema.cjs');
 const { CHANNEL_STATIC_SPECS } = require('../channels/registry.cjs');
@@ -82,14 +83,7 @@ ${clearStmt}  try { window.__agPrismThought?.reloadConfig?.(); } catch {}
 const REFRESH_LEGACY_AI = buildRefreshLegacyAiExpr(false);
 const LLM_SETTINGS_MUTATIONS = new Set(['llm-save-profile', 'llm-save-bindings', 'llm-validate-and-save',
   'llm-delete-profile', 'llm-disable-profile', 'llm-set-profile-enabled', 'llm-undo-delete', 'ai-clear-keys']);
-const AI_BROADCAST_MUTATIONS = new Set([
-  ...LLM_SETTINGS_MUTATIONS,
-  'config-reset',
-  'config-reset-preferences',
-  'config-import',
-  'snapshot-restore',
-  'proxy-save',
-]);
+const AI_BROADCAST_MUTATIONS = new Set([...LLM_SETTINGS_MUTATIONS, 'config-reset', 'config-reset-preferences', 'config-import', 'snapshot-restore', 'proxy-save']);
 function readCurrentConfig(ctx, baseDir) {
   if (typeof ctx.readConfig === 'function') {
     const c = ctx.readConfig();
@@ -121,6 +115,7 @@ async function triggerBroadcastRefresh(ctx) {
 function getDlcService(ctx, baseDir) {
   if (ctx.dlcManagerService) return ctx.dlcManagerService;
   const dlcOpts = resolveDlcContextOptions(ctx, baseDir);
+  if (!dlcOpts.configPath) dlcOpts.configPath = path.join(resolveConfigDir(ctx, baseDir), 'config.json');
   if (ctx.rpc && typeof ctx.rpc === 'object' && !ctx.dlcDir && !ctx.dlcOpts) {
     const key = `${baseDir}|${dlcOpts.baseDir}`;
     const cached = DOCK_RPC_DLC_CACHE.get(ctx.rpc);
@@ -236,9 +231,8 @@ async function dispatchPrismDockAction(act, payload, ctx, baseDir, configDir) {
   switch (act) {
     case 'dlc-state': {
       const cfg = readCurrentConfig(ctx, baseDir);
-      const showDownloadableContent = payload.showDownloadableContent !== undefined ? Boolean(payload.showDownloadableContent) : cfg.showDownloadableContent !== false;
-      const state = await getDlcService(ctx, baseDir).getDlcState({ ...(ctx.dlcOpts || {}), showDownloadableContent });
-      return annotateDlcState(state, baseDir, cfg, configDir);
+      const state = await getDlcService(ctx, baseDir).getDlcState({ ...(ctx.dlcOpts || {}), showDownloadableContent: false });
+      return annotateDlcState({ ...state, showDownloadableContent: false }, baseDir, cfg, configDir);
     }
     case 'dlc-theme-manifest': {
       const cfg = readCurrentConfig(ctx, baseDir);
@@ -262,15 +256,21 @@ async function dispatchPrismDockAction(act, payload, ctx, baseDir, configDir) {
       return getDlcService(ctx, baseDir).getInstallStatus(packId, ctx.dlcOpts || {});
     }
     case 'dlc-import-zip': {
+      const rawZipPath = payload.zipPath ?? payload.path;
+      if (typeof rawZipPath === 'string' && isNonLocalOrUncPath(rawZipPath)) return { ok: false, error: 'blocked_sensitive_path' };
       const safeDlcOpts = isPlainObject(ctx.dlcOpts) ? { ...ctx.dlcOpts } : {};
-      delete safeDlcOpts.packMeta;
-      delete safeDlcOpts.manifest;
-      delete safeDlcOpts.remoteCatalogVerified;
-      delete safeDlcOpts.trustedUiReleases;
-      const importRes = getDlcService(ctx, baseDir).importOfflineZip(payload.zipPath ?? payload.path, {
-        ...safeDlcOpts,
-        remoteCatalogVerified: false,
-        trustedUiReleases: undefined,
+      delete safeDlcOpts.packMeta; delete safeDlcOpts.manifest; delete safeDlcOpts.remoteCatalogVerified; delete safeDlcOpts.trustedUiReleases;
+      const activeConfigPath = typeof safeDlcOpts.configPath === 'string' && safeDlcOpts.configPath.trim() ? safeDlcOpts.configPath.trim() : path.join(configDir, 'config.json');
+      const guardOpts = { configPath: activeConfigPath };
+      if (typeof rawZipPath === 'string' && rawZipPath.trim()) {
+        const trimmedZip = rawZipPath.trim();
+        if (isBlockedPrivatePathSync(trimmedZip, guardOpts).blocked) return { ok: false, error: 'blocked_sensitive_path' };
+        try {
+          if (isBlockedPrivatePathSync(fs.realpathSync(path.resolve(trimmedZip)), guardOpts).blocked) return { ok: false, error: 'blocked_sensitive_path' };
+        } catch (err) { if (err?.code && err.code !== 'ENOENT') return { ok: false, error: 'blocked_sensitive_path' }; }
+      }
+      const importRes = getDlcService(ctx, baseDir).importOfflineZip(rawZipPath, {
+        ...safeDlcOpts, configPath: activeConfigPath, remoteCatalogVerified: false, trustedUiReleases: undefined,
         ...(typeof payload.expectedSha256 === 'string' ? { expectedSha256: payload.expectedSha256 } : {}),
       });
       if (importRes?.ok) {

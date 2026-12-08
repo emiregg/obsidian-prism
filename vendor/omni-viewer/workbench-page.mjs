@@ -1,5 +1,6 @@
 // Obsidian Prism — Omni Streaming Workbench Frontend (workbench-page.mjs)
 import { WORKBENCH_I18N_TR } from './workbench-i18n-tr.mjs';
+import { isStrictLoopbackOnly } from '../../src/security/net-guard.mjs';
 
 const EXT_KIND_MAP = Object.freeze({
   mp4: 'video', webm: 'video', mov: 'video', m4v: 'video', mkv: 'video', ogv: 'video', avi: 'video',
@@ -541,6 +542,7 @@ function bootPrismWorkbench(INIT_STATE, I18N_TABLE) {
     lang: INIT_STATE.lang || urlQs.get('lang') || 'zh-CN',
     rawContent: INIT_STATE.rawContent || hashQs.get('raw') || urlQs.get('raw') || '',
     sandboxUrl: INIT_STATE.sandboxUrl || '',
+    offline: INIT_STATE.offline !== false,
     meta: INIT_STATE.meta || null,
     textBuffer: '',
     truncated: false,
@@ -1423,7 +1425,7 @@ function bootPrismWorkbench(INIT_STATE, I18N_TABLE) {
     img.src = url;
   }
 
-  // ── Engine 2 & 5: Pan-Zoom Vector / Bitmap / Mermaid Stage ───────────────
+  // Engine 2 & 5: Pan-Zoom Vector / Bitmap / Mermaid Stage
   function mountPanZoomStage({ isVector, svgMarkup, imgUrl, rawSource }) {
     let viewMode = 'canvas';
     let backdrop = 'checker';
@@ -1642,7 +1644,7 @@ function bootPrismWorkbench(INIT_STATE, I18N_TABLE) {
     };
   }
 
-  // ── Engine 1: Video & Audio Streaming Stage (Frame Step, A-B, PNG, WebAudio Waveform) ─
+  // Engine 1: Video & Audio Streaming Stage
   function mountMediaStage(isAudio) {
     toolsEl.replaceChildren();
     stageEl.replaceChildren();
@@ -2057,8 +2059,7 @@ function bootPrismWorkbench(INIT_STATE, I18N_TABLE) {
     };
   }
 
-  // ── Engine 3: HTML Responsive Sandbox & PDF Native Stream ─────────────────
-  // 严格核验目标资源确实为真实 PDF（文件后缀 .pdf 或后端确认 application/pdf），严禁显式 kind=pdf 绕过沙盒加载 HTML/SVG
+  // Engine 3: HTML Sandbox & PDF Stream
   function isVerifiedPdfResource() {
     const cleanPath = String(state.path || '').split(/[?#]/)[0].trim().toLowerCase();
     if (/\.(?:html?|xhtml|svg)$/i.test(cleanPath)) return false;
@@ -2069,7 +2070,10 @@ function bootPrismWorkbench(INIT_STATE, I18N_TABLE) {
 
   function injectSrcdocCspMeta(rawHtml) {
     const html = String(rawHtml ?? '');
-    const metaTag = '<meta http-equiv="Content-Security-Policy" content="connect-src \'none\'; form-action \'none\'">';
+    const csp = state.offline !== false
+      ? "default-src 'none'; script-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+      : "connect-src 'none'; form-action 'none'";
+    const metaTag = `<meta http-equiv="Content-Security-Policy" content="${csp}">`;
     const doctypeMatch = /^\s*<!doctype\b[^>]*>/i.exec(html);
     if (doctypeMatch) {
       const idx = doctypeMatch.index + doctypeMatch[0].length;
@@ -2109,7 +2113,7 @@ function bootPrismWorkbench(INIT_STATE, I18N_TABLE) {
     const previewPane = el('div', 'wb-sandbox-preview-pane');
     const frameWrap = el('div', 'wb-sandbox-frame-wrap');
     const frame = el('iframe', 'wb-sandbox-frame');
-    frame.setAttribute('sandbox', 'allow-scripts');
+    frame.setAttribute('sandbox', state.offline !== false ? '' : 'allow-scripts');
     frame.setAttribute('referrerpolicy', 'no-referrer');
     frameWrap.appendChild(frame);
     previewPane.appendChild(frameWrap);
@@ -2206,7 +2210,7 @@ function bootPrismWorkbench(INIT_STATE, I18N_TABLE) {
     return () => {};
   }
 
-  // ── Engine 4a: Data Table Stage (CSV / TSV / JSONL) ───────────────────────
+  // Engine 4a: Data Table Stage
   function mountTableStage() {
     toolsEl.replaceChildren();
     stageEl.replaceChildren();
@@ -2395,7 +2399,7 @@ function bootPrismWorkbench(INIT_STATE, I18N_TABLE) {
     return () => {};
   }
 
-  // ── Engine 4b: Font Waterfall Specimen Stage (TTF / OTF / WOFF2) ──────────
+  // Engine 4b: Font Waterfall Stage
   function mountFontStage() {
     toolsEl.replaceChildren();
     stageEl.replaceChildren();
@@ -2488,7 +2492,7 @@ function bootPrismWorkbench(INIT_STATE, I18N_TABLE) {
     };
   }
 
-  // ── Fallback Plain Text Stage ─────────────────────────────────────────────
+  // Fallback Plain Text Stage
   function mountPlainTextStage() {
     toolsEl.replaceChildren();
     stageEl.replaceChildren();
@@ -2545,7 +2549,7 @@ function bootPrismWorkbench(INIT_STATE, I18N_TABLE) {
     return () => {};
   }
 
-  // ── Master Loader & Dispatcher ────────────────────────────────────────────
+  // Master Loader & Dispatcher
   let loadSeq = 0;
 
   async function mountCurrentResource() {
@@ -2800,6 +2804,7 @@ export function renderWorkbenchHtml(ctx = {}) {
     ? resolvedKind
     : '';
 
+  const offline = isStrictLoopbackOnly();
   const initPayload = {
     baseUrl: ctx.baseUrl || '',
     token: ctx.token || '',
@@ -2814,6 +2819,7 @@ export function renderWorkbenchHtml(ctx = {}) {
     lang: ctx.lang || ctx.language ? lang : '',
     rawContent: typeof ctx.rawContent === 'string' ? ctx.rawContent : '',
     sandboxUrl: typeof ctx.sandboxUrl === 'string' ? ctx.sandboxUrl : '',
+    offline,
     meta: ctx.meta && typeof ctx.meta === 'object' ? ctx.meta : null,
   };
 
@@ -2831,7 +2837,7 @@ export function renderWorkbenchHtml(ctx = {}) {
 <html lang="${escapeHtml(lang)}" data-wb-theme="${escapeHtml(theme)}" data-wb-palette="${escapeHtml(palette)}" data-wb-light-preset="${escapeHtml(lightPreset)}" data-wb-accent="${escapeHtml(accent)}" data-wb-corners="${escapeHtml(corners)}">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1">${offline ? "\n<meta http-equiv=\"Content-Security-Policy\" content=\"img-src 'self' data: blob:;\">" : ''}
 <title>${escapeHtml(fileName)} · Prism Omni</title>
 <style id="ag-prism-workbench-css">${WORKBENCH_CSS}</style>
 </head>

@@ -168,6 +168,11 @@ test('Redteam P0-3 & P1-5: INLINE_DIFF_BINDING requires sidebarHostVerified, rem
       skipHostConfig: true,
       startDaemon: false,
     });
+    fs.writeFileSync(
+      path.join(targetPluginDir, 'config.json'),
+      JSON.stringify({ inlineDiff: 'on' }, null, 2),
+      'utf8'
+    );
 
     daemon = new PrismDaemon({
       rootDir: targetPluginDir,
@@ -466,7 +471,7 @@ test('Redteam P0-1 & P1-1 & P1-4: zombie singleton prevention, no-RPC native fal
   client.destroy();
   assert.equal(client.getDebugState().destroyed, true);
   assert.equal(win.__agPrismInlineDiff, undefined);
-  const expr = cdp.buildInlineDiffInjectExpression(cdp.DEFAULT_CONFIG);
+  const expr = cdp.buildInlineDiffInjectExpression({ ...cdp.DEFAULT_CONFIG, inlineDiff: 'on' });
   const sandbox = {
     window: null,
     globalThis: null,

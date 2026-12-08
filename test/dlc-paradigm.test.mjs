@@ -127,15 +127,21 @@ test('official pack kinds and remote catalog kinds must match the manifest', asy
     }
     const id = 'catalog-theme';
     const zip = buildZip({ 'manifest.json': JSON.stringify(packageManifest(id, 'theme', files)), ...files });
-    const fetchFn = async () => new Response(zip);
+    let fetchCalls = 0;
+    const fetchFn = async () => { fetchCalls += 1; return new Response(zip); };
     const packMeta = {
       id, kind: 'ui-addon', url: 'https://rmvdesi.github.io/obsidian-prism/dlc/catalog-theme.zip',
       sha256: crypto.createHash('sha256').update(zip).digest('hex'),
     };
     const remoteOpts = { dlcDir, fetchFn, skipDnsLookup: true };
-    assert.equal((await installRemotePack(id, { ...remoteOpts, packMeta })).code, 'dlc_unknown_kind');
+    const remoteBad = await installRemotePack(id, { ...remoteOpts, packMeta });
+    assert.equal(remoteBad.ok, false);
+    assert.equal(remoteBad.error, 'remote_dlc_disabled_offline');
     assert.equal(fs.existsSync(dlcDir), false);
-    assert.equal((await installRemotePack(id, { ...remoteOpts, packMeta: { ...packMeta, kind: 'theme' } })).ok, true);
+    const remoteGood = await installRemotePack(id, { ...remoteOpts, packMeta: { ...packMeta, kind: 'theme' } });
+    assert.equal(remoteGood.ok, false);
+    assert.equal(remoteGood.error, 'remote_dlc_disabled_offline');
+    assert.equal(fetchCalls, 0);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -167,10 +173,14 @@ test('engine ZIPs require the official binary or every file of an explicit trust
       id, kind: 'engine-dlc', url: 'https://rmvdesi.github.io/obsidian-prism/dlc/wallpaper-scene-engine.zip',
       sha256: digest(zip),
     };
+    let remoteFetchCalls = 0;
     const remote = await installRemotePack(id, {
-      ...trusted, dlcDir: path.join(root, 'remote'), packMeta, skipDnsLookup: true, fetchFn: async () => new Response(zip),
+      ...trusted, dlcDir: path.join(root, 'remote'), packMeta, skipDnsLookup: true, fetchFn: async () => { remoteFetchCalls += 1; return new Response(zip); },
     });
-    assert.equal(remote.ok, true);
+    assert.equal(remote.ok, false);
+    assert.equal(remote.error, 'remote_dlc_disabled_offline');
+    assert.equal(remoteFetchCalls, 0);
+    assert.equal(fs.existsSync(path.join(root, 'remote')), false);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -572,7 +582,12 @@ test('static scans reject executable UI code, unsafe URLs, and unsafe CSS in bot
     }).ok, true);
     const foreignFiles = { 'entry.js': 'const url = "http://www.w3.org/2000/svg/other";' };
     assert.equal(importOfflineZip(writePackageZip(root, packageManifest('foreign-url', 'ui-addon', foreignFiles), foreignFiles), { dlcDir: addonDir }).code, 'dlc_static_security_failed');
-    const allowedFiles = { 'entry.js': 'fetch("https://rmvdesi.github.io/obsidian-prism/a"); fetch("http://127.0.0.1:4312/status");' };
+    // Former upstream rmvdesi.github.io URLs are now blocked in hardened offline fork
+    const blockedUpstreamFiles = { 'entry.js': 'fetch("https://rmvdesi.github.io/obsidian-prism/a");' };
+    assert.equal(importOfflineZip(writePackageZip(root, packageManifest('blocked-upstream', 'ui-addon', blockedUpstreamFiles), blockedUpstreamFiles), {
+      dlcDir: path.join(root, 'blocked-upstream', 'dlc'), trustedUiReleases: trustedFor('blocked-upstream', blockedUpstreamFiles),
+    }).code, 'dlc_static_security_failed');
+    const allowedFiles = { 'entry.js': 'fetch("http://127.0.0.1:4312/status");' };
     assert.equal(importOfflineZip(writePackageZip(root, packageManifest('allowed-urls', 'ui-addon', allowedFiles), allowedFiles), {
       dlcDir: path.join(root, 'allowed-urls', 'dlc'), trustedUiReleases: trustedFor('allowed-urls', allowedFiles),
     }).ok, true);

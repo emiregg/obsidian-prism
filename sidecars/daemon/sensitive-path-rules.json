@@ -33,10 +33,16 @@
     "obsidian-prism-storage-guard.json",
     "obsidian-prism-usage-rollup.json",
     "obsidian-prism-usage-rollup-cache.json",
+    "obsidian-prism-drafts.json",
+    "obsidian-prism-proxy.json",
     "module-memory.json",
     "project-partitions.json",
     "config.backup.json",
-    "daemon.log"
+    "daemon.log",
+    ".pgpass",
+    "consolehost_history.txt",
+    "hosts.yml",
+    "logins.json"
   ],
   "extensions": [
     ".env",
@@ -62,7 +68,8 @@
     ".gemini",
     ".azure",
     ".claude",
-    ".codex"
+    ".codex",
+    ".obsidian"
   ],
   "sshKeyNames": [
     "id_rsa",

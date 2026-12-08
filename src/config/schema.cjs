@@ -113,6 +113,24 @@ function validateFeaturesConfig(raw) {
   return out;
 }
 
+const DAEMON_ONLY_CONFIG_KEYS = Object.freeze(new Set(['blockedPaths']));
+
+function isDaemonOnlyConfigKey(key) {
+  return typeof key === 'string' && DAEMON_ONLY_CONFIG_KEYS.has(key);
+}
+
+function validateBlockedPathsConfig(raw) {
+  if (!Array.isArray(raw) || raw.length > 64) return null;
+  const out = [];
+  for (const item of raw) {
+    if (typeof item !== 'string' || item.length > 1024 || /[\0\r\n]/.test(item)) return null;
+    const trimmed = item.trim();
+    if (!trimmed) return null;
+    out.push(trimmed);
+  }
+  return out;
+}
+
 // 声明式配置 Schema：保持字段顺序与历史 DEFAULT_CONFIG / VALIDATORS / config.example.json 100% 对齐
 const CONFIG_SCHEMA = {
   language: Object.freeze({ type: 'enum', values: CANONICAL_LANG_VALUES, default: 'auto', aliasPair: 'lang', aliasKind: 'string' }),
@@ -165,7 +183,7 @@ const CONFIG_SCHEMA = {
   ambientIntensity: Object.freeze({ type: 'enum', values: Object.freeze(['0', '35', '70', '100']), default: '100' }),
   darkAura: Object.freeze({ type: 'enum', values: Object.freeze(['subtle', 'balanced', 'vivid']), default: 'subtle' }),
   thoughtView: Object.freeze({ type: 'enum', values: Object.freeze(['immersive', 'bilingual']), default: 'immersive' }),
-  omniModule: Object.freeze({ type: 'enum', values: ON_OFF_VALUES, default: 'on', coerceBoolToOnOff: true }),
+  omniModule: Object.freeze({ type: 'enum', values: ON_OFF_VALUES, default: 'off', coerceBoolToOnOff: true }),
   linkTarget: Object.freeze({ type: 'enum', values: Object.freeze(['builtin', 'external']), default: 'builtin' }),
   sidebarStudio: Object.freeze({ type: 'enum', values: ON_OFF_VALUES, default: 'off', coerceBoolToOnOff: true }),
   hostLocalization: Object.freeze({ type: 'enum', values: AUTO_ON_OFF_VALUES, default: 'auto' }),
@@ -177,7 +195,7 @@ const CONFIG_SCHEMA = {
   autoPromptCdpRelaunch: Object.freeze({ type: 'boolean', optional: true, strictBoolean: true, inValidators: false }),
   autoRelaunchOnBareLaunch: Object.freeze({ type: 'boolean', optional: true, strictBoolean: true, inValidators: false }),
   themeId: Object.freeze({ type: 'string', default: 'classic', maxLength: 64, customValidate: normalizeThemeId }),
-  showDownloadableContent: Object.freeze({ type: 'boolean', default: true, stringBoolMode: 'notOff' }),
+  showDownloadableContent: Object.freeze({ type: 'boolean', default: false, stringBoolMode: 'notOff' }),
   hiddenDockTabs: Object.freeze({ type: 'string', default: '', maxLength: 64, customValidate: normalizeHiddenDockTabs }),
   prismDockPinned: Object.freeze({ type: 'boolean', default: false, stringBoolMode: 'strictOn' }),
   sidePanelVerticalTabs: Object.freeze({ type: 'enum', values: ON_OFF_VALUES, default: 'off', coerceBoolToOnOff: true, dockOnly: true }),
@@ -195,12 +213,16 @@ const CONFIG_SCHEMA = {
   storageGuard: Object.freeze({ type: 'enum', values: ON_OFF_VALUES, default: 'on', coerceBoolToOnOff: true, dockOnly: true }),
   hostPerf: Object.freeze({ type: 'enum', values: ON_OFF_VALUES, default: 'on', coerceBoolToOnOff: true, dockOnly: true }),
   composerDrafts: Object.freeze({ type: 'enum', values: ON_OFF_VALUES, default: 'off', coerceBoolToOnOff: true, dockOnly: true }),
-  inlineDiff: Object.freeze({ type: 'enum', values: ON_OFF_VALUES, default: 'on', coerceBoolToOnOff: true, dockOnly: true }),
+  inlineDiff: Object.freeze({ type: 'enum', values: ON_OFF_VALUES, default: 'off', coerceBoolToOnOff: true, dockOnly: true }),
   strictInputFocus: Object.freeze({ type: 'enum', values: ON_OFF_VALUES, default: 'on', coerceBoolToOnOff: true, dockOnly: true }),
   batterySaver: Object.freeze({ type: 'enum', values: ON_OFF_VALUES, default: 'off', coerceBoolToOnOff: true, dockOnly: true }),
 };
 Object.defineProperty(CONFIG_SCHEMA, 'features', {
   value: Object.freeze({ type: 'object', optional: true, inValidators: false, customValidate: validateFeaturesConfig }),
+  enumerable: false,
+});
+Object.defineProperty(CONFIG_SCHEMA, 'blockedPaths', {
+  value: Object.freeze({ type: 'array', optional: true, inValidators: false, customValidate: validateBlockedPathsConfig }),
   enumerable: false,
 });
 Object.freeze(CONFIG_SCHEMA);
@@ -452,6 +474,9 @@ module.exports = {
   normalizeThemeId,
   normalizeHiddenDockTabs,
   validateFeaturesConfig,
+  DAEMON_ONLY_CONFIG_KEYS,
+  isDaemonOnlyConfigKey,
+  validateBlockedPathsConfig,
   validateConfigEntry,
   isPerformanceModeExplicit,
   wasPerformanceModeAuto,

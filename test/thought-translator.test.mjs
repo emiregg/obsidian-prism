@@ -284,6 +284,37 @@ function createMockDomEnv(extraWindowProps = {}) {
   return { makeEl, doc, docEl, rootBody, localStorage, storageMap, sandbox };
 }
 
+function enableRemoteOutboundForTest(t) {
+  const prev = process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+  process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = '1';
+  t.after(() => {
+    if (prev === undefined) delete process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+    else process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = prev;
+  });
+}
+
+test('Default offline loopback-only mode blocks remote AI and machine translate calls in ThoughtTranslatorService', async (t) => {
+  const prev = process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+  delete process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prism-tt-offline-'));
+  t.after(() => {
+    if (prev === undefined) delete process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+    else process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = prev;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+  const svc = new ThoughtTranslatorService({
+    configDir: tmpDir,
+    configFile: path.join(tmpDir, 'thought.json'),
+    cacheFile: path.join(tmpDir, 'cache.json'),
+    fetchImpl: async () => { throw new Error('must not be called offline'); },
+  });
+  t.after(() => svc.dispose());
+  await assert.rejects(() => svc.translateMachine('Hello world', null, 'zh-CN'), /offline_loopback_only/);
+  const modelsRes = await svc.fetchModels({ baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-test' });
+  assert.equal(modelsRes.ok, false);
+  assert.match(String(modelsRes.error || ''), /offline loopback-only mode/i);
+});
+
 test('Open-source defaults use neutral engineering prompts, enforce HTTP(S) URL whitelist, and redact multi-format secrets', () => {
   for (const [presetName, prompt] of Object.entries(SYSTEM_PROMPTS)) {
     assert.ok(prompt.length > 30, `Preset ${presetName} should be non-empty`);
@@ -378,7 +409,8 @@ test('Multi-profile CRUD and key masking never expose raw API keys in sanitized 
   }
 });
 
-test('OpenAI /models fetch, testConnection latency, SSE AI stream, and inline-code machine translate work end-to-end', async () => {
+test('OpenAI /models fetch, testConnection latency, SSE AI stream, and inline-code machine translate work end-to-end', async (t) => {
+  enableRemoteOutboundForTest(t);
   const tmpDir = mkRealTempDir('prism-thought-net-');
   try {
     const encoder = new TextEncoder();
@@ -638,7 +670,8 @@ test('Task 1: Restores clickable file:// source & #L line pills delegating to na
   assert.ok(body.textContent.includes('XSS1') && body.textContent.includes('XSS2'));
 });
 
-test('Task 2: Allows keyless local Ollama / LM Studio / vLLM with Qwen3 no-thinking params and surfaces explicit machine-fallback badge', async () => {
+test('Task 2: Allows keyless local Ollama / LM Studio / vLLM with Qwen3 no-thinking params and surfaces explicit machine-fallback badge', async (t) => {
+  enableRemoteOutboundForTest(t);
   assert.equal(isKeylessAllowedEndpoint('http://127.0.0.1:11434/v1'), true);
   assert.equal(isKeylessAllowedEndpoint('http://localhost:1234/v1'), true);
   assert.equal(isKeylessAllowedEndpoint('http://[::1]:8000/v1'), true);
@@ -2518,7 +2551,8 @@ test('Zero-flicker streaming: appendData preserves CSS.highlights Range offsets,
   api.destroy();
 });
 
-test('Mixed-language CoT regression: Chinese-prefixed English reasoning is never skipped, skipped responses never poison cache/lock panel, and stale overlays clear', async () => {
+test('Mixed-language CoT regression: Chinese-prefixed English reasoning is never skipped, skipped responses never poison cache/lock panel, and stale overlays clear', async (t) => {
+  enableRemoteOutboundForTest(t);
   const tmpDir = mkRealTempDir('prism-thought-mixed-');
   try {
     const gtxCalls = [];
@@ -2671,7 +2705,8 @@ test('Mixed-language CoT regression: Chinese-prefixed English reasoning is never
   }
 });
 
-test('8-locale targetLang adaptation: prompt/boundary routing, GTX tl= mapping, EN/JA/KO/ES/FR/DE/zh-TW trigger rules, yue->zh-CN migration & cache isolation', async () => {
+test('8-locale targetLang adaptation: prompt/boundary routing, GTX tl= mapping, EN/JA/KO/ES/FR/DE/zh-TW trigger rules, yue->zh-CN migration & cache isolation', async (t) => {
+  enableRemoteOutboundForTest(t);
   const tmpDir = mkRealTempDir('prism-thought-8lang-');
   try {
     // 1) normalizeTargetLang & canonicalizeThoughtSkeleton Japanese/Korean preservation
@@ -2912,7 +2947,8 @@ test('8-locale targetLang adaptation: prompt/boundary routing, GTX tl= mapping, 
   }
 });
 
-test('PR #13 security hardening: cross-origin key isolation, bounded 4 MiB response reader, thought_source tag stripping & non-silent _persistStore failure', async () => {
+test('PR #13 security hardening: cross-origin key isolation, bounded 4 MiB response reader, thought_source tag stripping & non-silent _persistStore failure', async (t) => {
+  enableRemoteOutboundForTest(t);
   const tmpDir = mkRealTempDir('prism-thought-pr13-');
   try {
     const capturedRequests = [];
@@ -3079,7 +3115,7 @@ test('PR #13 security hardening: cross-origin key isolation, bounded 4 MiB respo
   }
 });
 
-test('Issue #14 system proxy detection: Windows reg query, macOS scutil, env priority, 30s cache & loopback/NO_PROXY/ProxyOverride bypass', () => {
+test('Issue #14 system proxy detection: Windows reg query, macOS scutil, env priority, 30s cache & loopback/NO_PROXY/ProxyOverride bypass', (t) => {
   // 1) Windows reg query: ProxyEnable=0x1 + per-protocol http/https/socks + ProxyOverride
   const winSplitOut = [
     '',
@@ -3167,7 +3203,17 @@ test('Issue #14 system proxy detection: Windows reg query, macOS scutil, env pri
   assert.equal(shouldBypassProxy('http://192.168.1.50:11434/v1', ['192.168.*']), true);
   assert.equal(shouldBypassProxy('https://translate.googleapis.com/translate_a/single', parsedWin.bypass), false);
 
-  // 4) Resolution precedence (env -> OS) + OS 30s cache + silent fallback on exec error
+  // 4) Default strict-offline mode skips OS/env proxy resolution; opt-in exercises precedence + 30s cache
+  assert.equal(
+    resolveSystemProxy('https://translate.googleapis.com/translate_a/single', {
+      env: { HTTPS_PROXY: 'http://127.0.0.1:9001' },
+      osConfig: parsedWin,
+    }),
+    null,
+    'Strict offline mode must return null without probing proxy'
+  );
+  enableRemoteOutboundForTest(t);
+
   const fromEnvHttps = resolveSystemProxy('https://translate.googleapis.com/translate_a/single', {
     env: { HTTPS_PROXY: 'http://127.0.0.1:9001', HTTP_PROXY: 'http://127.0.0.1:9002' },
     osConfig: { enabled: false, http: null, https: null, bypass: [] },
@@ -3228,7 +3274,8 @@ test('Issue #14 system proxy detection: Windows reg query, macOS scutil, env pri
   }
 });
 
-test('Issue #14 end-to-end local proxy transport: HTTP forwarding, SSE streaming, CONNECT handshake, AbortSignal cancel & redirect:error enforcement', async () => {
+test('Issue #14 end-to-end local proxy transport: HTTP forwarding, SSE streaming, CONNECT handshake, AbortSignal cancel & redirect:error enforcement', async (t) => {
+  enableRemoteOutboundForTest(t);
   const tmpDir = mkRealTempDir('prism-thought-proxy-e2e-');
   const activeSockets = new Set();
   const trackSocket = (sock) => {
@@ -3581,7 +3628,8 @@ test('Issue #14 thought-settings-ui: renders 8-locale usage hint, 5+1 anti-trans
   assert.ok(usageHint.textContent.length > 10);
 });
 
-test('Red-team security hardening: HTTPS proxy SNI servername, microtask queue cancel slot release, 8 MiB stream/zlib bomb cap, single-segment credential redaction, NO_PROXY ReDoS & absolute OS proxy commands', async () => {
+test('Red-team security hardening: HTTPS proxy SNI servername, microtask queue cancel slot release, 8 MiB stream/zlib bomb cap, single-segment credential redaction, NO_PROXY ReDoS & absolute OS proxy commands', async (t) => {
+  enableRemoteOutboundForTest(t);
   const tmpDir = mkRealTempDir('prism-thought-redteam-');
   const activeSockets = new Set();
   const trackSocket = (s) => {
@@ -3928,11 +3976,12 @@ test('Red-team security hardening: HTTPS proxy SNI servername, microtask queue c
       assert.ok(Date.now() - t0 < 250, 'Collapsed wildcard NO_PROXY entry must evaluate without catastrophic backtracking');
       assert.equal(shouldBypassProxy('https://sub.example.com/v1', ['***example.com']), true);
 
-      // 4D) Win32 & macOS OS proxy probes invoke absolute system binary paths
+      // 4D) Win32 & macOS OS proxy probes invoke absolute system binary paths (opt-in)
       const expectedWinReg = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'reg.exe');
       const seenCmds = [];
       detectOsSystemProxy({
         platform: 'win32',
+        allowRemoteOutbound: true,
         execFileSyncFn: (cmd) => {
           seenCmds.push(cmd);
           return '';
@@ -3940,6 +3989,7 @@ test('Red-team security hardening: HTTPS proxy SNI servername, microtask queue c
       });
       detectOsSystemProxy({
         platform: 'darwin',
+        allowRemoteOutbound: true,
         execFileSyncFn: (cmd) => {
           seenCmds.push(cmd);
           return '';
@@ -3947,6 +3997,7 @@ test('Red-team security hardening: HTTPS proxy SNI servername, microtask queue c
       });
       await detectOsSystemProxyAsync({
         platform: 'win32',
+        allowRemoteOutbound: true,
         execFileAsyncFn: async (cmd) => {
           seenCmds.push(cmd);
           return '';
@@ -3954,6 +4005,7 @@ test('Red-team security hardening: HTTPS proxy SNI servername, microtask queue c
       });
       await detectOsSystemProxyAsync({
         platform: 'darwin',
+        allowRemoteOutbound: true,
         execFileAsyncFn: async (cmd) => {
           seenCmds.push(cmd);
           return '';
@@ -4133,7 +4185,8 @@ test('Issue #99: thought-client + tool-step-verbs translates v2.35 tool steps be
   assert.equal(sumSearched.textContent, 'marketplace for "computer use"');
 });
 
-test('SSE sync scanner: lossless split-UTF8, EOF trailing line, async-iterable body, <think> strip, plain-string prompt & 9 locales', async () => {
+test('SSE sync scanner: lossless split-UTF8, EOF trailing line, async-iterable body, <think> strip, plain-string prompt & 9 locales', async (t) => {
+  enableRemoteOutboundForTest(t);
   const { createSseDeltaScanner } = await import('../vendor/thought-translator/sse-delta-scanner.mjs');
   const tmpDir = mkRealTempDir('prism-sse-sync-');
   try {
@@ -4236,7 +4289,8 @@ test('SSE sync scanner: lossless split-UTF8, EOF trailing line, async-iterable b
   }
 });
 
-test('_noThinkRejectedKeys caches confirmed 400 rejection and prevents pollution when retry also fails', async () => {
+test('_noThinkRejectedKeys caches confirmed 400 rejection and prevents pollution when retry also fails', async (t) => {
+  enableRemoteOutboundForTest(t);
   const tmpDir = mkRealTempDir('prism-nothink-cache-');
   try {
     let calls = [];
@@ -4492,7 +4546,8 @@ test('repo-sync deploys vendor/thought-translator/sse-delta-scanner.mjs', async 
   }
 });
 
-test('PR #139 compromise: 9-locale concise English tool-summary prompts (incl. tr, 0 CJK) & custom prompt keeps minimal boundary guard without language override', async () => {
+test('PR #139 compromise: 9-locale concise English tool-summary prompts (incl. tr, 0 CJK) & custom prompt keeps minimal boundary guard without language override', async (t) => {
+  enableRemoteOutboundForTest(t);
   const CANONICAL_9 = ['zh-CN', 'zh-TW', 'en', 'ja', 'ko', 'es', 'fr', 'de', 'tr'];
   const CJK_RE = /[\u3400-\u9FFF\uF900-\uFAFF]/;
 
@@ -4597,7 +4652,8 @@ test('PR #139 compromise: 9-locale concise English tool-summary prompts (incl. t
   }
 });
 
-test('Model-bucketed thought cache: hashThoughtKey isolates profile/model, clears memory & disk on model switch, and thought-client reloadConfig invalidates localStorage', async () => {
+test('Model-bucketed thought cache: hashThoughtKey isolates profile/model, clears memory & disk on model switch, and thought-client reloadConfig invalidates localStorage', async (t) => {
+  enableRemoteOutboundForTest(t);
   const tmpDir = mkRealTempDir('prism-thought-modelbucket-');
   try {
     const thoughtText = 'Analyzing the asynchronous retry queue and state reconciliation paths before modifying cache eviction.';
@@ -4730,7 +4786,8 @@ test('Model-bucketed thought cache: hashThoughtKey isolates profile/model, clear
   }
 });
 
-test('Multi-protocol routing (anthropic / gemini): ThoughtTranslatorService & PromptSuggesterService adapt endpoints, auth headers, JSON & SSE streams', async () => {
+test('Multi-protocol routing (anthropic / gemini): ThoughtTranslatorService & PromptSuggesterService adapt endpoints, auth headers, JSON & SSE streams', async (t) => {
+  enableRemoteOutboundForTest(t);
   const tmpDir = mkRealTempDir('prism-thought-multiproto-');
   try {
     const seen = [];
@@ -4882,7 +4939,8 @@ test('Multi-protocol routing (anthropic / gemini): ThoughtTranslatorService & Pr
   }
 });
 
-test('Red-team P1/P2 regressions: saveConfig origin-change key guard, _fetchPinnedDirect TOCTOU pinning, useProxy=false direct mode, clearCache epoch race & multi-line Anthropic SSE', async () => {
+test('Red-team P1/P2 regressions: saveConfig origin-change key guard, _fetchPinnedDirect TOCTOU pinning, useProxy=false direct mode, clearCache epoch race & multi-line Anthropic SSE', async (t) => {
+  enableRemoteOutboundForTest(t);
   const tmpDir = mkRealTempDir('prism-thought-rt-p1p2-');
   try {
     // 1) saveConfig blocks origin change without new apiKey (prevents silent secret exfiltration)
@@ -5046,6 +5104,7 @@ test('Red-team P1/P2 regressions: saveConfig origin-change key guard, _fetchPinn
 });
 
 test('Redteam R2 P1-2 & P1-3: saveConfig preserves omitted baseUrl + blocks empty override, SOCKS5 fails closed on timeout/error, and _requestMachineRoute pins direct DNS IP', async (t) => {
+  enableRemoteOutboundForTest(t);
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prism-r2-p1-2-3-'));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
@@ -5234,6 +5293,7 @@ test('Redteam R2 P1-2 & P1-3: saveConfig preserves omitted baseUrl + blocks empt
 });
 
 test('Track 6B regression: diagnose() native Anthropic/Gemini headers + useProxy:false direct, translateToolSummariesBatch inflight dedup & *.localhost loopback pinning', async (t) => {
+  enableRemoteOutboundForTest(t);
   const tmpDir = mkRealTempDir('prism-thought-track6b-');
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
@@ -5513,6 +5573,7 @@ test('normalizeAiProtocol handles trailing DNS root dot and blocks substring hos
 });
 
 test('Issue #347: custom relay baseUrl preserves bare origin and custom routes without forced /v1 while supporting bare-origin 404 fallback on fetchModels', async (t) => {
+  enableRemoteOutboundForTest(t);
   const tmpDir = mkRealTempDir('prism-thought-347-');
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
   const seen = [];

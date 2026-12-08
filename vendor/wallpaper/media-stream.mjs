@@ -25,8 +25,18 @@ import {
 } from './media-security.mjs';
 import { resolveAuthorizedSteamItem } from './steam-connector.mjs';
 import { readBlobFileAsync } from './media-blob-reader.mjs';
+import { isBlockedPrivatePathSync } from '../../src/security/path-guard.mjs';
 
 export { readBlobFileAsync };
+
+function buildBakedPrivateGuardOpts(validateOpts = {}) {
+  const opts = validateOpts && typeof validateOpts === 'object' ? { ...validateOpts } : {};
+  if (!opts.configPath && typeof opts.policyConfigPath === 'string' && opts.policyConfigPath.trim()) {
+    opts.configPath = opts.policyConfigPath.trim();
+  }
+  opts.allowManagedSidecarData = true;
+  return opts;
+}
 
 function resolveValidatedBakedCacheRootSync(renderedCacheDir, validateOpts = {}) {
   if (typeof renderedCacheDir !== 'string') {
@@ -39,8 +49,15 @@ function resolveValidatedBakedCacheRootSync(renderedCacheDir, validateOpts = {})
   if (isUncOrDevicePath(trimmed)) {
     return { ok: false, code: 'blocked-unc-or-device', error: 'UNC and NT device paths are not allowed' };
   }
+  const bakedGuardOpts = buildBakedPrivateGuardOpts(validateOpts);
   const resolved = path.resolve(trimmed);
-  if (isUncOrDevicePath(resolved) || hasWindowsShortNameSegment(resolved) || hasRedlineSegment(resolved) || isSystemOrBlockedSubpath(resolved, validateOpts)) {
+  if (
+    isUncOrDevicePath(resolved) ||
+    hasWindowsShortNameSegment(resolved) ||
+    hasRedlineSegment(resolved) ||
+    isSystemOrBlockedSubpath(resolved, validateOpts) ||
+    isBlockedPrivatePathSync(resolved, bakedGuardOpts).blocked
+  ) {
     return { ok: false, code: 'blocked-sensitive-path', error: 'Baked scene cache directory is in a blocked location' };
   }
   let dirStat;
@@ -59,7 +76,13 @@ function resolveValidatedBakedCacheRootSync(renderedCacheDir, validateOpts = {})
   } catch {
     return { ok: false, code: 'dir-unreadable', error: 'Failed to resolve canonical baked scene cache directory' };
   }
-  if (isUncOrDevicePath(realCacheDir) || hasWindowsShortNameSegment(realCacheDir) || hasRedlineSegment(realCacheDir) || isSystemOrBlockedSubpath(realCacheDir, validateOpts)) {
+  if (
+    isUncOrDevicePath(realCacheDir) ||
+    hasWindowsShortNameSegment(realCacheDir) ||
+    hasRedlineSegment(realCacheDir) ||
+    isSystemOrBlockedSubpath(realCacheDir, validateOpts) ||
+    isBlockedPrivatePathSync(realCacheDir, bakedGuardOpts).blocked
+  ) {
     return { ok: false, code: 'blocked-sensitive-path', error: 'Resolved baked scene cache directory is in a blocked location' };
   }
   return { ok: true, realCacheDir };
@@ -67,6 +90,7 @@ function resolveValidatedBakedCacheRootSync(renderedCacheDir, validateOpts = {})
 
 // 严格校验由 Scene DLC 烘焙缓存目录生成的 .mp4 视频，绝不放宽普通 local 路径对 .gemini/.antigravity 的隔离防线
 export function validateBakedSceneVideoPath(filePath, renderedCacheDir, validateOpts = {}) {
+  const bakedGuardOpts = buildBakedPrivateGuardOpts(validateOpts);
   const rootCheck = resolveValidatedBakedCacheRootSync(renderedCacheDir, validateOpts);
   if (!rootCheck.ok) return rootCheck;
   const realCacheDir = rootCheck.realCacheDir;
@@ -93,7 +117,12 @@ export function validateBakedSceneVideoPath(filePath, renderedCacheDir, validate
   if (isUncOrDevicePath(resolved)) {
     return { ok: false, code: 'blocked-unc-or-device', error: 'UNC and NT device paths are not allowed' };
   }
-  if (hasWindowsShortNameSegment(resolved) || hasRedlineSegment(resolved) || isSystemOrBlockedSubpath(resolved, validateOpts)) {
+  if (
+    hasWindowsShortNameSegment(resolved) ||
+    hasRedlineSegment(resolved) ||
+    isSystemOrBlockedSubpath(resolved, validateOpts) ||
+    isBlockedPrivatePathSync(resolved, bakedGuardOpts).blocked
+  ) {
     return { ok: false, code: 'blocked-sensitive-path', error: 'Baked scene video path is in a blocked location' };
   }
   if (!isStrictlyWithinDir(resolved, realCacheDir)) {
@@ -120,6 +149,7 @@ export function validateBakedSceneVideoPath(filePath, renderedCacheDir, validate
     hasWindowsShortNameSegment(realPath) ||
     hasRedlineSegment(realPath) ||
     isSystemOrBlockedSubpath(realPath, validateOpts) ||
+    isBlockedPrivatePathSync(realPath, bakedGuardOpts).blocked ||
     !isStrictlyWithinDir(realPath, realCacheDir) ||
     hasSymlinkInChain(realPath, realCacheDir)
   ) {
@@ -135,6 +165,9 @@ export function validateBakedSceneVideoPath(filePath, renderedCacheDir, validate
       : MAX_VIDEO_FILE_BYTES;
   let fd = null;
   try {
+    if (isBlockedPrivatePathSync(realPath, bakedGuardOpts).blocked) {
+      return { ok: false, code: 'blocked-sensitive-path', error: 'Baked scene video path is in a blocked location' };
+    }
     fd = fs.openSync(realPath, 'r');
     const st = fs.fstatSync(fd);
     if (!st.isFile() || (lst.ino && st.ino && (lst.ino !== st.ino || lst.dev !== st.dev))) {
@@ -294,11 +327,13 @@ export function createMediaStreamController(ctx) {
       const lst = fs.lstatSync(targetRealPath);
       if (lst.isSymbolicLink() || !lst.isFile()) return sendPlain(403, 'Invalid target');
 
+      const privateGuardOpts = isBakedSceneVideo ? buildBakedPrivateGuardOpts(validateOpts) : validateOpts;
       const isPathSafe = (p) =>
         p === targetRealPath &&
         !isUncOrDevicePath(p) &&
         !hasWindowsShortNameSegment(p) &&
         !hasRedlineSegment(p) &&
+        !isBlockedPrivatePathSync(p, privateGuardOpts).blocked &&
         (isBakedSceneVideo
           ? !isSystemOrBlockedSubpath(p, validateOpts) &&
             path.extname(p).toLowerCase() === '.mp4' &&

@@ -9,8 +9,10 @@ import { createSnapshot, diffSnapshot, listSnapshots, restoreSnapshot } from './
 const require = createRequire(import.meta.url);
 const {
   CONFIG_SCHEMA,
+  DAEMON_ONLY_CONFIG_KEYS,
   DEFAULT_CONFIG,
   createFreshInstallConfig,
+  isDaemonOnlyConfigKey,
   reconcileConfigAliases,
   validateConfigEntry,
 } = require('../config/schema.cjs');
@@ -49,7 +51,40 @@ export function assertExportAncestorsNoSymlink(targetDir, { platform = process.p
   }
 }
 
-export const validPreference = (key, value) => !SENSITIVE_KEY.test(key) && validateConfigEntry(key, value);
+export const validPreference = (key, value) => !SENSITIVE_KEY.test(key) && !isDaemonOnlyConfigKey(key) && validateConfigEntry(key, value);
+
+function readLiveDiskConfigSync(env) {
+  const cdpCfgPath = env?.ctx?.cdp?.CONFIG_PATH || env?.ctx?.rpc?.getCdp?.()?.CONFIG_PATH;
+  const candidates = [];
+  if (typeof cdpCfgPath === 'string' && cdpCfgPath.trim()) candidates.push(path.resolve(cdpCfgPath.trim()));
+  if (typeof env?.configDir === 'string' && env.configDir.trim()) candidates.push(path.join(path.resolve(env.configDir.trim()), 'config.json'));
+  if (typeof env?.baseDir === 'string' && env.baseDir.trim()) candidates.push(path.join(path.resolve(env.baseDir.trim()), 'config.json'));
+  const seen = new Set();
+  for (const cfgPath of candidates) {
+    if (seen.has(cfgPath)) continue;
+    seen.add(cfgPath);
+    const st = assertNotSymlinkSync(cfgPath, 'config.json');
+    if (!st) continue;
+    if (!st.isFile()) throw new Error(`Active config path is not a regular file: ${cfgPath}`);
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8').replace(/^\uFEFF/, ''));
+    if (!isObject(parsed)) throw new Error(`Active config is not a JSON object: ${cfgPath}`);
+    return parsed;
+  }
+  return null;
+}
+
+function preserveDaemonOnlyKeys(env, nextCfg, fallbackCfg = null) {
+  const out = { ...nextCfg };
+  const liveDisk = readLiveDiskConfigSync(env);
+  const source = liveDisk || (isObject(fallbackCfg) ? fallbackCfg : null);
+  for (const key of DAEMON_ONLY_CONFIG_KEYS) {
+    delete out[key];
+    if (source && Object.prototype.hasOwnProperty.call(source, key)) {
+      out[key] = Array.isArray(source[key]) ? [...source[key]] : source[key];
+    }
+  }
+  return out;
+}
 
 export function filterValidPreferencePatch(entries) {
   const list = Array.isArray(entries) ? entries : (isObject(entries) ? Object.entries(entries) : []);
@@ -99,7 +134,7 @@ export async function resetPreferences(env, keys, resetWidth = false, hooks = {}
   const baseDefaults = isFreshV2 ? createFreshInstallConfig() : DEFAULT_CONFIG;
   const patch = Object.fromEntries(keys.map((key) => [key, baseDefaults[key]]));
   if (isFreshV2) patch.configVersion = Math.max(2, Number(current.configVersion) || 2);
-  const nextCfg = { ...current, ...reconcileConfigAliases(patch) };
+  const nextCfg = preserveDaemonOnlyKeys(env, { ...current, ...reconcileConfigAliases(patch) }, current);
   const baseFeatures = isObject(current.features) ? { ...current.features } : {};
   if (resetWidth) delete baseFeatures.dockWidthPx;
   const hiddenSet = new Set(String(nextCfg.hiddenDockTabs || '').split(',').map((s) => s.trim()).filter(Boolean));
@@ -139,7 +174,7 @@ export async function importPreferences(env, payload, hooks = {}) {
   const { patch, appliedKeys, rejectedKeys } = filterValidPreferencePatch(entries);
   if (!appliedKeys.length) return { ok: false, code: 'empty_config_patch', appliedKeys, rejectedKeys };
   const prevCfg = env.readConfig();
-  const nextCfg = { ...prevCfg, ...reconcileConfigAliases(patch) };
+  const nextCfg = preserveDaemonOnlyKeys(env, { ...prevCfg, ...reconcileConfigAliases(patch) }, prevCfg);
   if (typeof writeConfig === 'function') writeConfig(env, nextCfg);
   const preserveExplicitDisabledFeatures = Object.hasOwn(raw, 'features') || !Object.hasOwn(raw, 'hiddenDockTabs');
   const syncedCfg = typeof syncFeaturesAndAiAfterConfigWrite === 'function'
@@ -176,10 +211,15 @@ export async function handleSnapshotAndResetAction(action, payload, env, hooks =
       if (!input.id) return { ok: false, code: 'snapshot_id_required' };
       const prevCfg = env.readConfig();
       const result = restoreSnapshot(baseDir, input.id);
-      env.markConfig(result.config);
+      const restoredCfg = preserveDaemonOnlyKeys(env, result.config, prevCfg);
+      if (JSON.stringify(restoredCfg) !== JSON.stringify(result.config) && typeof hooks.writeConfig === 'function') {
+        hooks.writeConfig(env, restoredCfg);
+      } else {
+        env.markConfig(restoredCfg);
+      }
       const syncedCfg = typeof hooks.syncFeaturesAndAiAfterConfigWrite === 'function'
-        ? await hooks.syncFeaturesAndAiAfterConfigWrite(env, result.config, { preserveExplicitDisabledFeatures: true })
-        : result.config;
+        ? await hooks.syncFeaturesAndAiAfterConfigWrite(env, restoredCfg, { preserveExplicitDisabledFeatures: true })
+        : restoredCfg;
       if (typeof hooks.dismissStorageGuardIfDisabled === 'function') {
         await hooks.dismissStorageGuardIfDisabled(env.ctx, prevCfg, syncedCfg);
       }

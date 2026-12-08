@@ -378,7 +378,7 @@ test('inline-diff-rpc 4: PrismDaemon registers INLINE_DIFF_BINDING regardless of
     });
     fs.writeFileSync(
       path.join(targetPluginDir, 'config.json'),
-      JSON.stringify({ omniModule: 'off', sidebarStudio: 'off', hostLocalization: 'off' }, null, 2),
+      JSON.stringify({ omniModule: 'off', sidebarStudio: 'off', hostLocalization: 'off', inlineDiff: 'on' }, null, 2),
       'utf8'
     );
 

@@ -121,7 +121,36 @@ test('detectActiveTunInterface accurately detects active TUN across macOS/Linux/
   assert.equal(isPublicDomainHost('internal-db'), false);
 });
 
-test('verifyOutboundUrlSafety: public domain + active TUN in auto mode allows 198.18.0.0/15, while blocking without TUN, literal IPs, mixed private IPs, and direct mode', async () => {
+function enableRemoteOutboundForTest(t) {
+  const prev = process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+  process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = '1';
+  t.after(() => {
+    if (prev === undefined) delete process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+    else process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = prev;
+  });
+}
+
+test('verifyOutboundUrlSafety: blocks non-loopback by default; with remote opt-in allows TUN Fake-IP in auto mode while blocking without TUN, literal IPs, mixed private IPs, and direct mode', async (t) => {
+  // 0) Default offline loopback-only mode blocks non-loopback hosts before DNS/TUN
+  const prev = process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+  delete process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+  try {
+    await assert.rejects(
+      () =>
+        verifyOutboundUrlSafety('https://api.openai.com/v1/models', {
+          proxyMode: 'auto',
+          platform: 'darwin',
+          networkInterfacesFn: MAC_ACTIVE_TUN,
+          dnsLookup: async () => [{ address: '198.18.0.42', family: 4 }],
+        }),
+      /offline loopback-only mode/i
+    );
+  } finally {
+    if (prev !== undefined) process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = prev;
+  }
+
+  enableRemoteOutboundForTest(t);
+
   // 1) Public domain + TUN + auto -> allowed with tunFakeIp=true
   const okMac = await verifyOutboundUrlSafety('https://api.openai.com/v1/models', {
     proxyMode: 'auto',
@@ -253,7 +282,8 @@ test('verifyOutboundUrlSafety: public domain + active TUN in auto mode allows 19
   }
 });
 
-test('LlmProfilesService, PromptEnhancerService, ThoughtTranslatorService & safeTrustedFetch work under pure TUN Fake-IP in auto mode and block in direct/no-TUN', async (t) => {
+test('LlmProfilesService, PromptEnhancerService & ThoughtTranslatorService work under pure TUN Fake-IP in auto mode (when remote outbound opted in) while safeTrustedFetch stays offline-disabled', async (t) => {
+  enableRemoteOutboundForTest(t);
   const dir = mkTmp();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -397,29 +427,18 @@ test('LlmProfilesService, PromptEnhancerService, ThoughtTranslatorService & safe
     /Blocked target host/i
   );
 
-  // 4) safeTrustedFetch (DLC download): auto + TUN succeeds, direct blocks
-  const dlcRes = await safeTrustedFetch('https://rmvdesi.github.io/obsidian-prism/dlc/manifest.json', {
-    env: {},
-    platform: 'darwin',
-    execFileAsyncFn: async () => '',
-    proxyConfig: { proxyMode: 'auto' },
-    dnsLookup: async () => [{ address: '198.18.0.55', family: 4 }],
-    networkInterfacesFn: MAC_ACTIVE_TUN,
-    directFetchFn: async () => ({ ok: true, status: 200, headers: new Headers(), text: async () => '{"packs":[]}' }),
-  });
-  assert.equal(dlcRes.ok, true);
-
+  // 4) safeTrustedFetch (DLC download): unconditionally disabled offline even when remote outbound is opted in
   await assert.rejects(
     () =>
       safeTrustedFetch('https://rmvdesi.github.io/obsidian-prism/dlc/manifest.json', {
         env: {},
         platform: 'darwin',
         execFileAsyncFn: async () => '',
-        proxyConfig: { proxyMode: 'direct' },
+        proxyConfig: { proxyMode: 'auto' },
         dnsLookup: async () => [{ address: '198.18.0.55', family: 4 }],
         networkInterfacesFn: MAC_ACTIVE_TUN,
         directFetchFn: async () => ({ ok: true, status: 200, headers: new Headers(), text: async () => '{"packs":[]}' }),
       }),
-    /SSRF/i
+    /remote_dlc_disabled_offline/
   );
 });

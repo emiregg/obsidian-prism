@@ -80,7 +80,7 @@ test('Prism Dock RPC: dlc-install / we-scene-props-open / dlc-uninstall 全链�
     baseDir: tmp,
     configDir: tmp,
     dlcDir,
-    dlcOpts: { baseDir: tmp, dlcDir, platform: 'win32' },
+    dlcOpts: { baseDir: tmp, dlcDir, platform: 'win32', arch: 'x64' },
     weBridgeOpts: { platform: 'win32', execFileImpl: (_f, _a, _o, cb) => cb(new Error('mock'), '', '') },
     readConfig: () => ({ language: 'zh-CN', showDownloadableContent: true }),
     broadcastConfigRefresh: async () => { refreshCount += 1; },
@@ -364,7 +364,7 @@ test('P1-1 & P1-4 安全门禁：we-scene RPC 无 wpSvc 时 fail-closed，且卸
       baseDir: tmp,
       configDir: tmp,
       dlcDir,
-      dlcOpts: { baseDir: tmp, dlcDir, platform: 'win32' },
+      dlcOpts: { baseDir: tmp, dlcDir, platform: 'win32', arch: 'x64' },
       readConfig: () => ({ language: 'zh-CN', showDownloadableContent: true }),
       rpc: { channelOrchestrator: { ensureWallpaperService: async () => svc } },
     };
@@ -567,6 +567,7 @@ test('Dock 跨页签 DLC 同步、扩展包文案防误解、scene 卡片点击�
   }
 
   const dock = sandbox.__agPrismDock;
+  dock.sync({ showDownloadableContent: true });
   const hostEl = doc.querySelector('[data-testid="ag-prism-dock-host"]');
 
   // 1) 未装 DLC 时在壁纸页点击 scene 卡片 -> 弹出安装横幅并滚动定位
@@ -896,7 +897,7 @@ test('Wave L #2/#3/#4/#5 (后端): 跨切换记忆、enabled 复开/主题切换
       },
     },
   }));
-  assert.equal(installLocalEngineDlc('wallpaper-scene-engine', { baseDir: tmp, dlcDir, platform: 'win32' }).ok, true);
+  assert.equal(installLocalEngineDlc('wallpaper-scene-engine', { baseDir: tmp, dlcDir, platform: 'win32', arch: 'x64' }).ok, true);
 
   const createMockWgc = () => {
     let active = null;
@@ -1124,7 +1125,7 @@ test('Codex P1/P2 回归：白名单路由 sync-we/reset、reconcile 并发目�
     general: { properties: { speed: { type: 'slider', value: 1 } } },
   }));
   fs.writeFileSync(path.join(sceneDir, 'preview.jpg'), Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]));
-  assert.equal(installLocalEngineDlc('wallpaper-scene-engine', { baseDir: tmp, dlcDir, platform: 'win32' }).ok, true);
+  assert.equal(installLocalEngineDlc('wallpaper-scene-engine', { baseDir: tmp, dlcDir, platform: 'win32', arch: 'x64' }).ok, true);
 
   let activeBridge = null;
   let standbyCount = 0;
@@ -1221,7 +1222,7 @@ test('Wave L P0/P2 回归：200 项多属性场景仅下发最小差异键（含
       },
     },
   }));
-  assert.equal(installLocalEngineDlc('wallpaper-scene-engine', { baseDir: tmp, dlcDir, platform: 'win32' }).ok, true);
+  assert.equal(installLocalEngineDlc('wallpaper-scene-engine', { baseDir: tmp, dlcDir, platform: 'win32', arch: 'x64' }).ok, true);
 
   const startPayloads = [];
   const mockWgc = {
@@ -1440,6 +1441,7 @@ function createWaveMDockHarness({ dlcInstalledInit = false, installBehavior = nu
     vm.runInContext(fs.readFileSync(fp, 'utf8'), vmCtx, { filename: fp });
   }
   const dock = sandbox.__agPrismDock;
+  dock.sync({ showDownloadableContent: true });
   const hostEl = doc.querySelector('[data-testid="ag-prism-dock-host"]');
   const flush = async (n = 4) => { for (let i = 0; i < n; i += 1) await new Promise((r) => setImmediate(r)); };
   return {
@@ -1460,7 +1462,7 @@ test('Wave M (后端): wp-gallery-open 按需注入与哈希复用 + dlc-install
     baseDir: tmp,
     configDir: tmp,
     dlcDir,
-    dlcOpts: { baseDir: tmp, dlcDir, platform: 'win32' },
+    dlcOpts: { baseDir: tmp, dlcDir, platform: 'win32', arch: 'x64' },
     evaluateInHost: async (expr) => vm.runInNewContext(expr, sandbox),
   };
 
@@ -1549,31 +1551,36 @@ test('Wave M (后端): wp-gallery-open 按需注入与哈希复用 + dlc-install
       onProgress: (st) => { seenPhases.push(st.phase); },
     };
 
-    // 模拟并发双击：同时发起两次 installRemotePack，仅允许 1 次真实下载请求
-    const p1 = installRemotePack('wallpaper-scene-engine', remoteOpts);
-    const p2 = installRemotePack('wallpaper-scene-engine', remoteOpts);
-    for (let i = 0; i < 10 && !releaseChunk2; i += 1) await new Promise((r) => setTimeout(r, 5));
-    assert.ok(releaseChunk2, 'chunk1 读完后应暂停等待 chunk2');
-    const midRpc = await executePrismDockAction('dlc-install-status', { id: 'wallpaper-scene-engine' }, ctx);
-    midStatuses.push(midRpc);
-    assert.equal(midRpc.ok, true);
-    assert.equal(midRpc.phase, 'downloading');
-    assert.equal(midRpc.receivedBytes, chunk1.byteLength);
-    assert.equal(midRpc.totalBytes, zipBuf.byteLength);
-    assert.ok(midRpc.percent > 0 && midRpc.percent < 100);
+    // 2) Offline fork: installRemotePack fails closed offline with 0 fetches; importOfflineZip succeeds offline and updates install status
+    const [r1, r2] = await Promise.all([
+      installRemotePack('wallpaper-scene-engine', remoteOpts),
+      installRemotePack('wallpaper-scene-engine', remoteOpts),
+    ]);
+    assert.equal(r1.ok, false);
+    assert.equal(r1.error, 'remote_dlc_disabled_offline');
+    assert.equal(r2.ok, false);
+    assert.equal(r2.error, 'remote_dlc_disabled_offline');
+    assert.equal(fetchCount, 0, 'Offline fork must never invoke remote DLC fetch');
 
-    releaseChunk2();
-    const [r1, r2] = await Promise.all([p1, p2]);
-    assert.equal(r1.ok, true);
-    assert.equal(r2.ok, true);
-    assert.equal(fetchCount, 1, '并发双击单飞锁必须确保只发起 1 次 fetch');
+    const offlineZipPath = path.join(tmp, 'wallpaper-scene-engine-offline.zip');
+    fs.writeFileSync(offlineZipPath, zipBuf);
+    const imp = importOfflineZip(offlineZipPath, {
+      baseDir: tmp,
+      dlcDir,
+      platform: 'win32',
+      arch: 'x64',
+      expectedSha256: zipSha,
+      trustedEngineReleases: remoteOpts.trustedEngineReleases,
+    });
+    assert.equal(imp.ok, true);
 
     const finalSt = getInstallStatus('wallpaper-scene-engine', { baseDir: tmp, dlcDir });
     assert.equal(finalSt.phase, 'done');
     assert.equal(finalSt.percent, 100);
-    for (const ph of ['connecting', 'downloading', 'verifying', 'extracting', 'done']) {
-      assert.ok(seenPhases.includes(ph), `必须完整经过 ${ph} 阶段`);
-    }
+    const statusRpc = await executePrismDockAction('dlc-install-status', { id: 'wallpaper-scene-engine' }, ctx);
+    assert.equal(statusRpc.ok, true);
+    assert.equal(statusRpc.phase, 'done');
+    assert.equal(statusRpc.percent, 100);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -1790,7 +1797,7 @@ test('Codex P1 回归：下载途中 uninstallPack 中止并串行阻塞在途 i
     releaseChunk();
     const [instRes, unRes] = await Promise.all([installPromise, uninstallPromise]);
     assert.equal(instRes.ok, false);
-    assert.equal(instRes.error, 'install_cancelled');
+    assert.equal(instRes.error, 'remote_dlc_disabled_offline');
     assert.equal(unRes.ok, true);
     assert.equal(fs.existsSync(path.join(dlcDir, 'wallpaper-scene-engine')), false, '卸载完成后绝不可再落盘已取消的安装包');
   } finally {
@@ -1827,7 +1834,7 @@ test('Codex 终审回归：cleanupSceneWindows 失败阻断卸载并保留 DLC�
       configDir: tmp,
       dlcDir,
       wallpaperConfigPath: wpCfgPath,
-      dlcOpts: { baseDir: tmp, dlcDir, platform: 'win32' },
+      dlcOpts: { baseDir: tmp, dlcDir, platform: 'win32', arch: 'x64' },
       sceneLedgerOpts: {
         ledgerPath,
         discoverLive: false,
@@ -1849,7 +1856,7 @@ test('Codex 终审回归：cleanupSceneWindows 失败阻断卸载并保留 DLC�
       configDir: tmp,
       dlcDir,
       wallpaperConfigPath: wpCfgPath,
-      dlcOpts: { baseDir: tmp, dlcDir, platform: 'win32' },
+      dlcOpts: { baseDir: tmp, dlcDir, platform: 'win32', arch: 'x64' },
       sceneLedgerOpts: {
         ledgerPath,
         discoverLive: false,
@@ -1973,7 +1980,7 @@ test('P1-1 & P1-2: savePatch/clearMedia/pickMedia cancel pending we-scene-render
       const origDetect = svc.weBridge?.detectEnvironment;
       let detectCallIdx = 0;
       const customSvc = createWallpaperService({
-        baseDir: tmp, dlcDir, configPath: path.join(tmp, 'wallpaper-p1c.json'), platform: 'win32',
+        baseDir: tmp, dlcDir, configPath: path.join(tmp, 'wallpaper-p1c.json'), platform: 'win32', arch: 'x64',
         weBridge: {
           computePropertiesHash: () => '000000000000',
           detectEnvironment: async () => {

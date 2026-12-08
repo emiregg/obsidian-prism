@@ -820,6 +820,7 @@ test('Phase 4D: all 16 channel builders wrap execution in structured try/catch e
     promptEnhancer: 'on',
     contextGuard: 'on',
     composerDrafts: 'on',
+    inlineDiff: 'on',
   };
 
   for (const ch of cdp.CHANNEL_REGISTRY) {

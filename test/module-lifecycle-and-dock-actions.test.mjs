@@ -386,6 +386,7 @@ test('proxy-get and proxy-save work independently when thoughtTranslate="off" an
     platform: 'win32',
     thoughtConfigFile: thoughtFile,
     nowFn: () => 10_000,
+    allowRemoteOutbound: true,
     execFileAsyncFn: async () => '    ProxyEnable    REG_DWORD    0x1\r\n    ProxyServer    REG_SZ    127.0.0.1:9999\r\n',
   });
   assert.equal((await pf.resolveProxyForUrl('https://api.example.com/a'))?.port, 9999);
@@ -599,6 +600,7 @@ test('DaemonLoop dynamically updates pollIntervalMs, watches AI config files (in
     platform: 'linux',
     thoughtConfigFile: legacyThoughtPath,
     nowFn: () => 20_000,
+    allowRemoteOutbound: true,
   });
   assert.equal((await pf.resolveProxyForUrl('https://api.example.com/x'))?.port, 8123);
 
@@ -945,7 +947,7 @@ test('Redteam R2 P1-5: proxy-get one-time migrates legacy thought proxy into obs
     assert.equal(fs.realpathSync.native(loop._legacyThoughtFile).toLowerCase(), fs.realpathSync.native(thoughtFile).toLowerCase());
     assert.equal(fs.realpathSync.native(loop._legacyProxyFile).toLowerCase(), fs.realpathSync.native(proxyFile).toLowerCase(), 'DaemonLoop must track obsidian-prism-proxy.json for drift');
 
-    const pf = createProxyFetch({ env: {}, platform: 'linux', proxyConfigFile: loop._legacyProxyFile, nowFn: () => 20_000 });
+    const pf = createProxyFetch({ env: {}, platform: 'linux', proxyConfigFile: loop._legacyProxyFile, nowFn: () => 20_000, allowRemoteOutbound: true });
     assert.equal((await pf.resolveProxyForUrl('https://api.example.com/x'))?.port, 8123);
 
     // Editing the dedicated proxy SSOT triggers AI reload + proxyFetch cache invalidation

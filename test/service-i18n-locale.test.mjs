@@ -128,7 +128,7 @@ test('ThoughtTranslatorService localizes default profile names and testConnectio
       assert.equal(noKey.code, 'MISSING_API_KEY');
       assert.equal(CJK_RE.test(noKey.error), false, `${loc} missingApiKey leaked CJK: ${noKey.error}`);
 
-      const badJson = await svc.testConnection({ model: 'gpt-4o-mini', baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-test' });
+      const badJson = await svc.testConnection({ model: 'gpt-4o-mini', baseUrl: 'http://127.0.0.1:11434/v1', apiKey: 'sk-test' });
       assert.equal(badJson.ok, false);
       assert.equal(badJson.code, 'INVALID_JSON');
       assert.equal(CJK_RE.test(badJson.error), false, `${loc} invalidJson leaked CJK: ${badJson.error}`);
@@ -154,14 +154,14 @@ test('ThoughtTranslatorService localizes default profile names and testConnectio
         text: async () => JSON.stringify({ choices: [{ finish_reason: finishReason, message: { content: '' } }] }),
       };
     });
-    const jaEmptyLen = await jaSvc.testConnection({ model: 'gpt-4o-mini', baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-test' });
+    const jaEmptyLen = await jaSvc.testConnection({ model: 'gpt-4o-mini', baseUrl: 'http://127.0.0.1:11434/v1', apiKey: 'sk-test' });
     assert.equal(jaEmptyLen.ok, false);
     assert.equal(jaEmptyLen.code, 'EMPTY_REPLY_LENGTH');
     assert.ok(jaEmptyLen.error.includes('出力トークン上限'));
     assert.ok(seenPrompt.includes('接続正常'));
 
     finishReason = 'stop';
-    const jaEmpty = await jaSvc.testConnection({ model: 'gpt-4o-mini', baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-test' });
+    const jaEmpty = await jaSvc.testConnection({ model: 'gpt-4o-mini', baseUrl: 'http://127.0.0.1:11434/v1', apiKey: 'sk-test' });
     assert.equal(jaEmpty.ok, false);
     assert.equal(jaEmpty.code, 'EMPTY_REPLY');
     assert.ok(jaEmpty.error.includes('応答本文が返されませんでした'));

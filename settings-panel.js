@@ -196,7 +196,7 @@
     effortSliderModule: S_AUTO,
     effortMemory: S_ON,
     periodicModelPicker: mkSp(['standard', 'keyboard3d', 'off'], null, { on: 'standard', '2d': 'standard', '3d': 'keyboard3d', lowpower: 'standard', true: 'standard', false: 'off' }),
-    omniModule: S_ON,
+    omniModule: S_OFF,
     linkTarget: mkSp(['builtin', 'external']),
     sidebarStudio: S_OFF,
     autoUpdate: S_OFF,
@@ -2688,7 +2688,6 @@ ap(groupsWrap,grpEl);
           const probeRepoStatusSilently = () => {
             if (repoProbedOnce || repoSyncBusy) return;
             repoProbedOnce = true;
-            void invokePrismRepoAction('status', version).then((st) => st && applyRepoStatusView(st, false));
             probeStorageSilently();
           };
           probeRepoRef = probeRepoStatusSilently;
@@ -2731,81 +2730,58 @@ ap(groupsWrap,grpEl);
           sa(updNote, 'data-ag-cs-update-note', '1');
           ap(aboutBox, updNote, ap(mkEl('div', CARD_CLS), buildRow(rowDefs.autoUpdate), buildRow(rowDefs.updateChannel)));
 
-          let updBusy = false;
-          const isSafeGhUrl = (u) => typeof u === 'string' && /^https:\/\/github\.com\/RMvdesi\/obsidian-prism(?:\/|$)/i.test(u.trim());
+          let updBusy = false, updOff = false;
           const applyUpdateView = (st) => {
-            if (!updChip[K_IC] || !st || st.offline || st.timeout) return;
+            if (!updChip[K_IC] || !st || st.timeout) return;
             const u = uiText(getLang()) || ui;
             runGuardedMut(() => {
               updLinkSlot[K_TC] = '';
+              if (st.disabled || st.offline || st.error === 'updates_disabled_offline') {
+                updOff = true; setVis(updBadge, false); setVis(applyUpdBtn, false);
+                checkUpdBtn.disabled = true; applyUpdBtn.disabled = true;
+                setChip(updChip, 'idle', 'Offline \u2014 updates disabled');
+                return;
+              }
               if (st.applied || st.hotReloaded || st.hotReloadExpected) {
-                setVis(updBadge, false);
-                setVis(applyUpdBtn, false);
+                setVis(updBadge, false); setVis(applyUpdBtn, false);
                 setChip(updChip, 'updated', u.updHotDone || 'Updated');
                 return;
               }
               if (st.hasUpdate) {
                 const tv = st.latestVersion || '';
-                updBadge[K_TC] = `v${tv}`;
-                setVis(updBadge, true);
-                sa(updChip, 'data-status', 'warn');
+                updBadge[K_TC] = `v${tv}`; setVis(updBadge, true); sa(updChip, 'data-status', 'warn');
                 if (st.manualRequired) {
-                  updChip[K_TC] = fmtTpl(u.updManualHint || 'v{0}', [tv]);
-                  setVis(applyUpdBtn, false);
-                  const href = isSafeGhUrl(st.downloadUrl) ? st.downloadUrl : isSafeGhUrl(st.releaseUrl) ? st.releaseUrl : '';
-                  if (href) {
-                    const a = mkEl('a', '', `v${tv} ↗`);
-                    sa(a, 'href', href);
-                    sa(a, 'target', '_blank');
-                    sa(a, 'rel', 'noopener noreferrer');
-                    sa(a, 'data-ag-cs-update-link', '1');
-                    ap(updLinkSlot, a);
-                  }
+                  updChip[K_TC] = fmtTpl(u.updManualHint || 'v{0}', [tv]); setVis(applyUpdBtn, false);
                 } else {
-                  updChip[K_TC] = fmtTpl(u.updAvailTpl || 'v{0}', [tv]);
-                  setVis(applyUpdBtn, true);
+                  updChip[K_TC] = fmtTpl(u.updAvailTpl || 'v{0}', [tv]); setVis(applyUpdBtn, true);
                 }
                 return;
               }
-              setVis(updBadge, false);
-              setVis(applyUpdBtn, false);
+              setVis(updBadge, false); setVis(applyUpdBtn, false);
               if (st.ok === false && st.error) setChip(updChip, 'error', st.error);
               else setChip(updChip, 'ok', fmtTpl(u.updUpToDate || 'v{0}', [st.currentVersion || version]));
             });
           };
           applyUpdateViewRef = applyUpdateView;
           onClk(checkUpdBtn, () => {
-            if (updBusy) return;
+            if (updBusy || updOff) return;
             updBusy = true;
-            runGuardedMut(() => {
-              checkUpdBtn.disabled = true;
-              setChip(updChip, 'idle', U('aboutRepoChecking', '...'));
-            });
+            runGuardedMut(() => { checkUpdBtn.disabled = true; setChip(updChip, 'idle', U('aboutRepoChecking', '...')); });
             void invokePrismRepoAction('check-update', version, { force: true, manual: true })
               .then((st) => st && applyUpdateView(st))
               .catch((e) => applyUpdateView({ ok: false, error: String(e?.message || e) }))
-              .finally(() => {
-                updBusy = false;
-                runGuardedMut(() => { if (checkUpdBtn[K_IC]) checkUpdBtn.disabled = false; });
-              });
+              .finally(() => { updBusy = false; runGuardedMut(() => { if (checkUpdBtn[K_IC]) checkUpdBtn.disabled = updOff; }); });
           });
           onClk(applyUpdBtn, () => {
-            if (updBusy) return;
+            if (updBusy || updOff) return;
             updBusy = true;
-            runGuardedMut(() => {
-              applyUpdBtn.disabled = true;
-              checkUpdBtn.disabled = true;
-              setChip(updChip, 'idle', (uiText(getLang()) || ui).updUpdating || '...');
-            });
+            runGuardedMut(() => { applyUpdBtn.disabled = true; checkUpdBtn.disabled = true; setChip(updChip, 'idle', (uiText(getLang()) || ui).updUpdating || '...'); });
             void invokePrismRepoAction('apply-update', version, { confirm: true })
               .then((st) => st && applyUpdateView(st))
               .catch((e) => applyUpdateView({ ok: false, error: String(e?.message || e) }))
               .finally(() => {
                 updBusy = false;
-                runGuardedMut(() => {
-                  if (applyUpdBtn[K_IC]) applyUpdBtn.disabled = false;
-                  if (checkUpdBtn[K_IC]) checkUpdBtn.disabled = false;
-                });
+                runGuardedMut(() => { if (applyUpdBtn[K_IC]) applyUpdBtn.disabled = updOff; if (checkUpdBtn[K_IC]) checkUpdBtn.disabled = updOff; });
               });
           });
 
@@ -3411,14 +3387,6 @@ ap(groupsWrap,grpEl);
       } else {
         syncRootState(sec, lang, ui);
       }
-      void invokePrismRepoAction('update-status', version)
-        .then((st) => {
-          if (!st) return;
-          cachedUpdStatus = st;
-          if (applyUpdateViewRef) applyUpdateViewRef(st);
-          else syncFoldBadgeOnly(st);
-        })
-        .catch(() => {});
     });
   };
 

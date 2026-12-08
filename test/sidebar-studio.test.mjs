@@ -3435,7 +3435,13 @@ test('batch-chat-sessions atomically moves/archives/deletes Chat sessions while 
 
 test('Spark list-spark-files and import-spark-file enforce traversal/extension guards, non-overwrite naming, and showStarterChips pref', async (t) => {
   const svc = createStudioSandboxService();
-  t.after(() => svc.dispose());
+  const srcDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-prism-spark-src1-'));
+  const srcFile = path.join(srcDir, 'source.md');
+  fs.writeFileSync(srcFile, '# Allowed Source', 'utf8');
+  t.after(() => {
+    svc.dispose();
+    fs.rmSync(srcDir, { recursive: true, force: true });
+  });
 
   await svc.handleRpcAction('switch-mode', { to: 'chat' });
   const box = await svc.handleRpcAction('create-spark-box', { name: '文档沙盒' });
@@ -3445,6 +3451,7 @@ test('Spark list-spark-files and import-spark-file enforce traversal/extension g
   // 正常导入两份同名文件 -> 自动重命名为合规后缀 -2 不覆写
   const imp1 = await svc.handleRpcAction('import-spark-file', {
     sparkProjectId: pid,
+    sourcePath: srcFile,
     fileName: 'notes.md',
     base64Data: Buffer.from('# Hello Spark', 'utf8').toString('base64'),
   });
@@ -3453,6 +3460,7 @@ test('Spark list-spark-files and import-spark-file enforce traversal/extension g
 
   const imp2 = await svc.handleRpcAction('import-spark-file', {
     sparkProjectId: pid,
+    sourcePath: srcFile,
     fileName: 'notes.md',
     base64Data: Buffer.from('# Second Copy', 'utf8').toString('base64'),
   });
@@ -3463,6 +3471,7 @@ test('Spark list-spark-files and import-spark-file enforce traversal/extension g
   for (const badName of ['../escape.txt', 'run.exe', 'secret.pem', 'script.ps1', '.env']) {
     const rej = await svc.handleRpcAction('import-spark-file', {
       sparkProjectId: pid,
+      sourcePath: srcFile,
       fileName: badName,
       base64Data: Buffer.from('bad', 'utf8').toString('base64'),
     });
@@ -3485,7 +3494,13 @@ test('Spark list-spark-files and import-spark-file enforce traversal/extension g
 
 test('RPC envelope enforces payload limit strictly by normalized action (blocks src.action spoofing)', async (t) => {
   const svc = createStudioSandboxService();
-  t.after(() => svc.dispose());
+  const srcDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-prism-spark-src2-'));
+  const srcFile = path.join(srcDir, 'large-note.txt');
+  fs.writeFileSync(srcFile, 'allowed', 'utf8');
+  t.after(() => {
+    svc.dispose();
+    fs.rmSync(srcDir, { recursive: true, force: true });
+  });
 
   // 1) 伪造 src.action='import-spark-file' 企图绕过普通 RPC 128KB 上限 -> 必须被拒绝
   const spoofed = await svc.handleRpcAction('set-prefs', {
@@ -3503,6 +3518,7 @@ test('RPC envelope enforces payload limit strictly by normalized action (blocks 
   const bigBuf = Buffer.alloc(180 * 1024, 0x41);
   const imp = await svc.handleRpcAction('import-spark-file', {
     sparkProjectId: pid,
+    sourcePath: srcFile,
     fileName: 'large-note.txt',
     base64Data: bigBuf.toString('base64'),
   });
@@ -3514,6 +3530,8 @@ test('RPC envelope enforces payload limit strictly by normalized action (blocks 
 test('Spark file import & listing enforce blocked extensions, Base64 precheck, -2 naming, atomic cleanup, and scope directory identity', async (t) => {
   const env = makeTempEnv('ag-prism-spark-sec-');
   const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-prism-spark-outside-'));
+  const allowedSrcFile = path.join(env.root, 'allowed-src.txt');
+  fs.writeFileSync(allowedSrcFile, 'ok', 'utf8');
   t.after(() => {
     fs.rmSync(env.root, { recursive: true, force: true });
     fs.rmSync(outsideDir, { recursive: true, force: true });
@@ -3534,6 +3552,7 @@ test('Spark file import & listing enforce blocked extensions, Base64 precheck, -
   for (const ext of blockedExts) {
     const res = await svc.handleRpcAction('import-spark-file', {
       sparkProjectId: pid,
+      sourcePath: allowedSrcFile,
       fileName: `evil${ext}`,
       base64Data: Buffer.from('payload', 'utf8').toString('base64'),
     });
@@ -3548,6 +3567,7 @@ test('Spark file import & listing enforce blocked extensions, Base64 precheck, -
   for (const ext of allowedExts) {
     const res = await svc.handleRpcAction('import-spark-file', {
       sparkProjectId: pid,
+      sourcePath: allowedSrcFile,
       fileName: `doc${ext}`,
       base64Data: Buffer.from('ok', 'utf8').toString('base64'),
     });
@@ -3558,6 +3578,7 @@ test('Spark file import & listing enforce blocked extensions, Base64 precheck, -
   for (const badB64 of ['not-base64!!!', 'abc', 'AA=A', '====', 'SGVs bG8=']) {
     const res = await svc.handleRpcAction('import-spark-file', {
       sparkProjectId: pid,
+      sourcePath: allowedSrcFile,
       fileName: 'bad-b64.txt',
       base64Data: badB64,
     });
@@ -3567,6 +3588,7 @@ test('Spark file import & listing enforce blocked extensions, Base64 precheck, -
   const overLimitB64 = 'A'.repeat(Math.ceil((8 * 1024 * 1024) / 3) * 4 + 4);
   const overLimitRes = await svc.handleRpcAction('import-spark-file', {
     sparkProjectId: pid,
+    sourcePath: allowedSrcFile,
     fileName: 'too-big.txt',
     base64Data: overLimitB64,
   });
@@ -3576,16 +3598,19 @@ test('Spark file import & listing enforce blocked extensions, Base64 precheck, -
   // 4) 同名冲突连续生成 -2、-3 且无括号、无残留 .tmp 文件
   const c1 = await svc.handleRpcAction('import-spark-file', {
     sparkProjectId: pid,
+    sourcePath: allowedSrcFile,
     fileName: 'report.md',
     base64Data: Buffer.from('v1', 'utf8').toString('base64'),
   });
   const c2 = await svc.handleRpcAction('import-spark-file', {
     sparkProjectId: pid,
+    sourcePath: allowedSrcFile,
     fileName: 'report.md',
     base64Data: Buffer.from('v2', 'utf8').toString('base64'),
   });
   const c3 = await svc.handleRpcAction('import-spark-file', {
     sparkProjectId: pid,
+    sourcePath: allowedSrcFile,
     fileName: 'report.md',
     base64Data: Buffer.from('v3', 'utf8').toString('base64'),
   });
@@ -3608,6 +3633,7 @@ test('Spark file import & listing enforce blocked extensions, Base64 precheck, -
   };
   const abortedImport = await svc.handleRpcAction('import-spark-file', {
     sparkProjectId: pid,
+    sourcePath: allowedSrcFile,
     fileName: 'aborted.md',
     base64Data: Buffer.from('should-clean-up', 'utf8').toString('base64'),
   });
@@ -3629,6 +3655,7 @@ test('Spark file import & listing enforce blocked extensions, Base64 precheck, -
   assert.equal(listEscaped.error?.code, ERROR_CODES.PROJECT_SCOPE_CONFLICT);
   const importEscaped = await svc.handleRpcAction('import-spark-file', {
     sparkProjectId: pid,
+    sourcePath: allowedSrcFile,
     fileName: 'escape.txt',
     base64Data: Buffer.from('x', 'utf8').toString('base64'),
   });

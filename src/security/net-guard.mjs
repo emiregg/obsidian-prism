@@ -206,18 +206,55 @@ function extractEmbeddedIpv4FromIpv6(h) {
   return null;
 }
 
-export function isExplicitLoopbackHost(rawHost) {
-  const host = String(rawHost || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-  if (!host) return false;
-  if (host === 'localhost' || host.endsWith('.localhost')) return true;
-  const v4 = parseIpv4Octets(host);
+export function isStrictLoopbackOnly(opts = {}) {
+  if (opts?.allowRemoteOutbound === true) return false;
+  if (process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND === '1') return false;
+  return true;
+}
+
+export function isLoopbackIp(rawIp) {
+  const ip = String(rawIp || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!ip) return false;
+  const v4 = parseIpv4Octets(ip);
   if (v4) return v4[0] === 127;
-  if (host.includes(':')) {
-    const h = parseIpv6Hextets(host);
+  if (ip.includes(':')) {
+    const h = parseIpv6Hextets(ip);
     if (!h) return false;
     return h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0 && h[6] === 0 && h[7] === 1;
   }
   return false;
+}
+
+export function isExplicitLoopbackHost(rawHost) {
+  const host = String(rawHost || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!host) return false;
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  return isLoopbackIp(host);
+}
+
+export async function resolveVerifiedLoopbackAddresses(rawHost, { dnsLookup = null } = {}) {
+  const host = String(rawHost || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!host) throw new Error('offline_loopback_only');
+  if (isLoopbackIp(host)) return [host];
+  if (!isExplicitLoopbackHost(host)) throw new Error('offline_loopback_only');
+  const lookupFn = typeof dnsLookup === 'function' ? dnsLookup : (h) => dns.promises.lookup(h, { all: true });
+  let records;
+  try {
+    records = await lookupFn(host, { all: true });
+  } catch (err) {
+    if (err?.code === 'ENOTFOUND' || err?.code === 'EAI_AGAIN') return ['127.0.0.1'];
+    throw err;
+  }
+  const rawList = Array.isArray(records) ? records : records ? [records] : [];
+  const addrs = rawList
+    .map((item) => (typeof item === 'string' ? item : item && typeof item.address === 'string' ? item.address : ''))
+    .filter(Boolean);
+  if (addrs.length === 0 || addrs.some((ip) => !isLoopbackIp(ip))) {
+    throw new Error('offline_loopback_only');
+  }
+  const v4 = addrs.filter((ip) => !ip.includes(':'));
+  const v6 = addrs.filter((ip) => ip.includes(':'));
+  return [...new Set([...v4, ...v6])];
 }
 
 /**
@@ -315,6 +352,10 @@ export async function verifyOutboundUrlSafety(urlStr, opts = {}) {
   // 用户显式填写的合法回环端点（如 http://127.0.0.1:11434 / http://localhost:1234 / http://[::1]:8000）放行
   if (isExplicitLoopbackHost(host)) {
     return { ok: true, host, loopback: true };
+  }
+
+  if (isStrictLoopbackOnly(opts)) {
+    throw new Error(`Blocked non-loopback outbound request to "${host}" (offline loopback-only mode)`);
   }
 
   // 非回环 IP 字面量：永远拦截 198.18.0.0/15 字面 IP；其余私有/保留地址段拒绝（除非显式配置 allowPrivateIp）

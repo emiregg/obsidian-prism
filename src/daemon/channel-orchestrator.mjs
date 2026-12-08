@@ -41,6 +41,7 @@ import {
 import { verifyAndHealEntry, verifyAndHealEntryUnlocked } from './session-heal.mjs';
 
 const require = createRequire(import.meta.url);
+const { isDaemonOnlyConfigKey } = require('../config/schema.cjs');
 
 export class ChannelOrchestrator {
   constructor(deps = {}) {
@@ -594,6 +595,9 @@ export class ChannelOrchestrator {
     const cdp = this.getCdp();
     if (!entriesObj || typeof entriesObj !== 'object' || Array.isArray(entriesObj)) {
       return { ok: false, config: cdp?.readConfig?.() || null, error: 'invalid_config' };
+    }
+    if (Object.keys(entriesObj).some((k) => isDaemonOnlyConfigKey(k))) {
+      return { ok: false, config: cdp?.readConfig?.() || null, error: 'policy_key_readonly' };
     }
     const validPatch = {};
     let count = 0;

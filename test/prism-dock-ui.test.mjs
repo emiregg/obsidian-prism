@@ -2155,10 +2155,11 @@ test('23. Wave U4 consumer polish: dismissible errors/toasts, 6-param wallpaper 
   assert.ok(optLocalHost.querySelector('[data-testid="prism-wp-fit-cover"]'), 'fit must render for non-builtin local media');
   assert.equal(optMod.getOpticsSearchItems(makeCtx({ state: { lang: 'zh-CN', wallpaper: wpLocal.cfg } })).some((i) => i.key === 'wp.fit'), true);
 
-  // 3) Workspace 3D periodic keyboard hard-lock + install failure dismissible card + uninstall relock
+  // 3) Workspace 3D periodic keyboard hard-lock + offline dlc-import-zip routing + error card + uninstall relock
   const wsHost = doc.createElement('div');
-  const wsPatches = [], wsToasts = [], wsModals = [];
-  let wsInstallShouldFail = true;
+  const wsPatches = [], wsToasts = [], wsModals = [], wsShuttles = [];
+  win.__agPrismDockShuttle = { open: (req) => wsShuttles.push(req) };
+  let wsUninstallShouldFail = true;
   const wsState = { lang: 'zh-CN', activeSubtab: 'models', config: { language: 'zh-CN', periodicModelPicker: 'standard', showDownloadableContent: true }, dlcState: { packs: [{ id: 'periodic-keyboard-3d', installed: false }], installed: [] } };
   const wsCtx = makeCtx({
     state: wsState,
@@ -2166,8 +2167,7 @@ test('23. Wave U4 consumer polish: dismissible errors/toasts, 6-param wallpaper 
     patchConfig: (p) => { wsPatches.push(p); Object.assign(wsState.config, p); return Promise.resolve({ ok: true }); },
     openModal: (o) => { wsModals.push(o); return { close() {} }; },
     callDock: async (a) => {
-      if (a === 'dlc-install') return wsInstallShouldFail ? { ok: false, code: 'dlc_download_failed' } : { ok: true, id: 'periodic-keyboard-3d' };
-      if (a === 'dlc-uninstall') return { ok: true, id: 'periodic-keyboard-3d' };
+      if (a === 'dlc-uninstall') return wsUninstallShouldFail ? { ok: false, code: 'dlc_download_failed' } : { ok: true, id: 'periodic-keyboard-3d' };
       return { ok: true };
     },
   });
@@ -2181,22 +2181,36 @@ test('23. Wave U4 consumer polish: dismissible errors/toasts, 6-param wallpaper 
   assert.equal(wsPatches.some((p) => p.periodicModelPicker === 'keyboard3d'), false, 'clicking locked 3D button must NEVER patch keyboard3d');
   assert.ok(wsToasts.some((t) => t.m.includes('3D')), 'clicking locked 3D button must toast install guidance');
 
-  wsHost.querySelector('[data-prism-action="dlc-install"]').click();
-  await new Promise((r) => setTimeout(r, 15));
-  const wsErrSlot = wsHost.querySelector('[data-testid="prism-ws-dlc-error"]');
-  assert.ok(wsErrSlot.querySelector('.dock-human-error-close'), 'install failure must render dismissible human error card');
-  wsErrSlot.querySelector('.dock-human-error-close').click();
-  assert.equal(wsErrSlot.children.length, 0, 'dismissing workspace DLC error card must clear slot completely');
+  // F16: default offline mode hides remote dlc-install and routes uninstalled/corrupted pack to dlc-import-zip
+  assert.equal(wsHost.querySelector('[data-prism-action="dlc-install"]'), null, 'offline default must NOT render remote dlc-install');
+  const wsImportBtn = wsHost.querySelector('[data-prism-action="dlc-import-zip"]');
+  assert.ok(wsImportBtn, 'offline default must route uninstalled 3D pack to dlc-import-zip');
+  wsImportBtn.click();
+  assert.ok(wsShuttles.some((r) => r.tab === 'system' && r.subTab === 'modules' && r.fieldId === 'dlc-offline-import'), 'dlc-import-zip must route to system/modules offline import');
 
-  // Install succeeds -> unlocks; then uninstall -> reverts to standard and relocks
-  wsInstallShouldFail = false;
-  wsHost.querySelector('[data-prism-action="dlc-install"]').click();
-  await new Promise((r) => setTimeout(r, 15));
+  wsState.dlcState = { packs: [{ id: 'periodic-keyboard-3d', installed: true, corrupted: true }], installed: [{ id: 'periodic-keyboard-3d', installed: true, corrupted: true }] };
+  wsMod.render(wsHost, wsCtx);
+  assert.equal(wsHost.querySelector('[data-prism-action="dlc-repair"]'), null, 'offline default must NOT render remote dlc-repair for corrupted pack');
+  assert.ok(wsHost.querySelector('[data-prism-action="dlc-import-zip"]'), 'corrupted pack in offline mode must route to dlc-import-zip');
+
+  // Installed pack unlocks -> uninstall failure shows dismissible error card -> uninstall succeeds -> reverts to standard and relocks
+  wsState.dlcState = { packs: [{ id: 'periodic-keyboard-3d', installed: true, verified: true, enabled: true }], installed: [{ id: 'periodic-keyboard-3d', installed: true, verified: true, enabled: true }] };
+  wsMod.render(wsHost, wsCtx);
   const k3dUnlocked = wsHost.querySelector('[data-prism-key="periodicModelPicker"]').querySelector('[data-value="keyboard3d"]');
   assert.equal(k3dUnlocked.getAttribute('data-locked'), null, 'installed 3D keyboard must unlock');
   wsHost.querySelector('[data-prism-action="dlc-uninstall"]').click();
   assert.equal(wsModals.length, 1);
   await wsModals[0].onConfirm();
+  await new Promise((r) => setTimeout(r, 15));
+  const wsErrSlot = wsHost.querySelector('[data-testid="prism-ws-dlc-error"]');
+  assert.ok(wsErrSlot.querySelector('.dock-human-error-close'), 'DLC failure must render dismissible human error card');
+  wsErrSlot.querySelector('.dock-human-error-close').click();
+  assert.equal(wsErrSlot.children.length, 0, 'dismissing workspace DLC error card must clear slot completely');
+
+  wsUninstallShouldFail = false;
+  wsHost.querySelector('[data-prism-action="dlc-uninstall"]').click();
+  assert.equal(wsModals.length, 2);
+  await wsModals[1].onConfirm();
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(wsState.config.periodicModelPicker, 'standard', 'uninstall must revert picker to standard');
   assert.equal(wsHost.querySelector('[data-prism-key="periodicModelPicker"]').querySelector('[data-value="keyboard3d"]').getAttribute('data-locked'), '1', 'uninstall must immediately re-lock 3D keyboard');
@@ -3741,11 +3755,17 @@ test('29. P0-B frontend broken-link regressions: allowInsecureHttp & HTTP errors
     wsHost.querySelector('[data-prism-key="composerRestyle"]').querySelector('[role="switch"]').click();
     assert.equal(phRow.classList.contains('is-disabled'), false, 'Enabling composerRestyle must re-enable placeholderStyle');
 
+    const aboutRepoCalls = [];
+    const aboutCtx = {
+      ...ctx,
+      callRepo: async (a) => { aboutRepoCalls.push(a); return { ok: true, hasUpdate: true, latestVersion: '1.0.9-beta.3' }; },
+    };
     const aboutHost = doc.createElement('div');
-    sandbox.__agPrismDockSystemAbout.renderAbout(aboutHost, ctx);
+    sandbox.__agPrismDockSystemAbout.renderAbout(aboutHost, aboutCtx);
     await new Promise((r) => setTimeout(r, 15));
     const applyBtn = aboutHost.querySelector('[data-dock-action="apply-update"]');
-    assert.equal(applyBtn.disabled, false, 'About tab auto update-status with hasUpdate=true must unlock apply-update button');
+    assert.deepEqual(aboutRepoCalls, [], 'About tab mount must NOT silently probe update-status offline');
+    assert.equal(applyBtn.disabled, true, 'About tab apply-update button must stay disabled on mount without silent probe');
   }
 });
 

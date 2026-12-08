@@ -60,7 +60,38 @@ test('proxyMode="direct" from caller config or getConfig returns null immediatel
   assert.equal(osCalls, 0);
 });
 
+function enableRemoteOutboundForTest(t) {
+  const prev = process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+  process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = '1';
+  t.after(() => {
+    if (prev === undefined) delete process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+    else process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = prev;
+  });
+}
+
+test('default offline loopback-only mode blocks non-loopback proxyFetch, fetchViaProxy and fetchPinnedDirect', async () => {
+  const prev = process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+  delete process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+  try {
+    const pf = createProxyFetch({
+      env: { HTTPS_PROXY: 'http://127.0.0.1:7777' },
+      platform: 'linux',
+      directFetchFn: async () => ({ ok: true, status: 200 }),
+    });
+    assert.equal(await pf.resolveProxyForUrl('https://api.openai.com/v1/models'), null);
+    await assert.rejects(() => pf('https://api.openai.com/v1/models'), /offline_loopback_only/);
+    const localRes = await pf('http://127.0.0.1:11434/v1/models');
+    assert.equal(localRes.status, 200);
+    const proxyInfo = { protocol: 'http:', hostname: '127.0.0.1', port: 7890 };
+    await assert.rejects(() => fetchViaProxy('https://api.example.com/v1', {}, proxyInfo), /offline_loopback_only/);
+    await assert.rejects(() => fetchPinnedDirect('https://api.example.com/v1', {}, '93.184.216.34'), /offline_loopback_only/);
+  } finally {
+    if (prev !== undefined) process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = prev;
+  }
+});
+
 test('proxyMode="direct" on disk blocks OS system proxy penetration even without caller getConfig', async (t) => {
+  enableRemoteOutboundForTest(t);
   const dir = makeTmpDir();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const thoughtFile = path.join(dir, 'obsidian-prism-thought.json');
@@ -89,6 +120,7 @@ test('proxyMode="direct" on disk blocks OS system proxy penetration even without
 });
 
 test('invalidateAllProxyFetchCaches immediately clears 30s TTL caches across all instances', async (t) => {
+  enableRemoteOutboundForTest(t);
   const dir = makeTmpDir();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const thoughtFile = path.join(dir, 'obsidian-prism-thought.json');
@@ -144,6 +176,7 @@ test('invalidateAllProxyFetchCaches immediately clears 30s TTL caches across all
 });
 
 test('invalidateAllProxyFetchCaches prevents stale in-flight disk load from poisoning cache', async (t) => {
+  enableRemoteOutboundForTest(t);
   const dir = makeTmpDir();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const thoughtFile = path.join(dir, 'obsidian-prism-thought.json');
@@ -183,6 +216,7 @@ test('invalidateAllProxyFetchCaches prevents stale in-flight disk load from pois
 });
 
 test('proxyMode="direct" (via getConfig or disk thoughtConfigFile) wins BEFORE env HTTPS_PROXY / HTTP_PROXY / ALL_PROXY', async (t) => {
+  enableRemoteOutboundForTest(t);
   const dir = makeTmpDir();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const thoughtFile = path.join(dir, 'obsidian-prism-thought.json');
@@ -305,7 +339,8 @@ test('network proxy SSOT: saveNetworkProxySync writes proxy.json only and direct
   assert.equal(fs.readFileSync(thoughtFile, 'utf8'), legacyRaw);
 });
 
-test('fetchViaProxy / fetchPinnedDirect fail closed on remote plain HTTP and private pinned IPs', async () => {
+test('fetchViaProxy / fetchPinnedDirect fail closed on remote plain HTTP and private pinned IPs', async (t) => {
+  enableRemoteOutboundForTest(t);
   const proxyInfo = { protocol: 'http:', hostname: '127.0.0.1', port: 7890 };
 
   await assert.rejects(

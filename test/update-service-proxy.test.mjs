@@ -198,30 +198,63 @@ test('Windows registry and macOS scutil system proxy output parsers handle disab
   assert.deepEqual(macOut.bypass, ['*.local', '169.254/16']);
 });
 
-test('detectOsSystemProxyAsync enforces windowsHide=true, shell=false, timeout, and Linux no-op', async () => {
-  const seen = [];
-  const winCfg = await detectOsSystemProxyAsync({
-    platform: 'win32',
-    timeoutMs: 1200,
-    execFileFn: (file, args, opts, cb) => {
-      seen.push({ file, args, opts });
-      cb(null, '    ProxyEnable    REG_DWORD    0x1\r\n    ProxyServer    REG_SZ    127.0.0.1:7890\r\n');
-    },
-  });
-  assert.equal(winCfg.enabled, true);
-  assert.match(seen[0].file, /reg\.exe$/i);
-  assert.equal(seen[0].opts.windowsHide, true);
-  assert.equal(seen[0].opts.shell, false);
-  assert.equal(seen[0].opts.timeout, 1200);
+test('detectOsSystemProxyAsync enforces strict offline zero-probe by default and windowsHide=true, shell=false, timeout, and Linux no-op when opt-in enabled', async () => {
+  const prevAllow = process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+  delete process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+  try {
+    let offlineProbes = 0;
+    const offlineCfg = await detectOsSystemProxyAsync({
+      platform: 'win32',
+      timeoutMs: 1200,
+      execFileFn: () => {
+        offlineProbes += 1;
+        throw new Error('must not probe OS proxy in strict offline mode');
+      },
+    });
+    assert.equal(offlineCfg, null);
+    assert.equal(offlineProbes, 0);
 
-  const linuxCfg = await detectOsSystemProxyAsync({
-    platform: 'linux',
-    execFileFn: () => { throw new Error('must not spawn on linux'); },
-  });
-  assert.equal(linuxCfg.enabled, false);
+    const seen = [];
+    const winCfg = await detectOsSystemProxyAsync({
+      platform: 'win32',
+      timeoutMs: 1200,
+      allowRemoteOutbound: true,
+      execFileFn: (file, args, opts, cb) => {
+        seen.push({ file, args, opts });
+        cb(null, '    ProxyEnable    REG_DWORD    0x1\r\n    ProxyServer    REG_SZ    127.0.0.1:7890\r\n');
+      },
+    });
+    assert.equal(winCfg.enabled, true);
+    assert.match(seen[0].file, /reg\.exe$/i);
+    assert.equal(seen[0].opts.windowsHide, true);
+    assert.equal(seen[0].opts.shell, false);
+    assert.equal(seen[0].opts.timeout, 1200);
+
+    const linuxCfg = await detectOsSystemProxyAsync({
+      platform: 'linux',
+      allowRemoteOutbound: true,
+      execFileFn: () => { throw new Error('must not spawn on linux'); },
+    });
+    assert.equal(linuxCfg.enabled, false);
+  } finally {
+    if (prevAllow === undefined) delete process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+    else process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = prevAllow;
+  }
 });
 
+function enableRemoteOutboundForTest(t) {
+  const prev = process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+  process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = '1';
+  t.after(() => {
+    if (prev === undefined) delete process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+    else process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = prev;
+  });
+}
+
 test('proxy resolution priority: (1) Env + NO_PROXY > (2) Ch5 customProxyUrl > (3) OS proxy (TTL + dedup) > (4) direct fallback', async (t) => {
+  enableRemoteOutboundForTest(t);
+  assert.equal(LATEST_RELEASE_API, '', 'upstream LATEST_RELEASE_API must be severed offline');
+  const sampleUrl = 'https://api.example.com/v1/models';
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prism-proxy-pri-'));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
@@ -243,7 +276,7 @@ test('proxy resolution priority: (1) Env + NO_PROXY > (2) Ch5 customProxyUrl > (
     thoughtConfigFile: thoughtCfgPath,
     nowFn: () => clock,
   });
-  assert.equal((await pfEnv.resolveProxyForUrl(LATEST_RELEASE_API))?.port, 7777);
+  assert.equal((await pfEnv.resolveProxyForUrl(sampleUrl))?.port, 7777);
   assert.equal(await pfEnv.resolveProxyForUrl('https://objects.githubusercontent.com/file'), null);
   assert.equal(osCalls, 0);
 
@@ -255,25 +288,25 @@ test('proxy resolution priority: (1) Env + NO_PROXY > (2) Ch5 customProxyUrl > (
     thoughtConfigFile: thoughtCfgPath,
     nowFn: () => clock,
   });
-  assert.equal((await pfCh5.resolveProxyForUrl(LATEST_RELEASE_API))?.port, 8888);
+  assert.equal((await pfCh5.resolveProxyForUrl(sampleUrl))?.port, 8888);
   assert.equal(osCalls, 0);
 
   // 2b) Ch5 proxyMode="auto" or "direct" does NOT use customProxyUrl, falls through to (3) OS proxy
   fs.writeFileSync(thoughtCfgPath, JSON.stringify({ proxyMode: 'auto', customProxyUrl: 'http://127.0.0.1:8888' }), 'utf8');
   pfCh5.clearCache();
   const concurrent = await Promise.all([
-    pfCh5.resolveProxyForUrl(LATEST_RELEASE_API),
-    pfCh5.resolveProxyForUrl(LATEST_RELEASE_API),
-    pfCh5.resolveProxyForUrl(LATEST_RELEASE_API),
+    pfCh5.resolveProxyForUrl(sampleUrl),
+    pfCh5.resolveProxyForUrl(sampleUrl),
+    pfCh5.resolveProxyForUrl(sampleUrl),
   ]);
   assert.equal(osCalls, 1, 'concurrent OS probes must coalesce into 1 execFile call');
   for (const p of concurrent) assert.equal(p?.port, 9999);
 
   // Within TTL -> still 1 call; after TTL -> 2 calls
-  assert.equal((await pfCh5.resolveProxyForUrl(LATEST_RELEASE_API))?.port, 9999);
+  assert.equal((await pfCh5.resolveProxyForUrl(sampleUrl))?.port, 9999);
   assert.equal(osCalls, 1);
   clock += SYSTEM_PROXY_CACHE_TTL_MS + 1;
-  assert.equal((await pfCh5.resolveProxyForUrl(LATEST_RELEASE_API))?.port, 9999);
+  assert.equal((await pfCh5.resolveProxyForUrl(sampleUrl))?.port, 9999);
   assert.equal(osCalls, 2);
 
   // 2c) Injected getConfig() with thoughtProxyUrl wins over disk/OS unless disabled
@@ -284,9 +317,9 @@ test('proxy resolution priority: (1) Env + NO_PROXY > (2) Ch5 customProxyUrl > (
     getConfig: () => cfgDynamic,
     thoughtConfigFile: thoughtCfgPath,
   });
-  assert.equal((await pfDyn.resolveProxyForUrl(LATEST_RELEASE_API))?.port, 6666);
+  assert.equal((await pfDyn.resolveProxyForUrl(sampleUrl))?.port, 6666);
   cfgDynamic = { proxyMode: 'direct', thoughtProxyUrl: 'http://127.0.0.1:6666' };
-  assert.equal(await pfDyn.resolveProxyForUrl(LATEST_RELEASE_API), null);
+  assert.equal(await pfDyn.resolveProxyForUrl(sampleUrl), null);
 
   // 3b) macOS scutil --proxy integration + ExceptionsList bypass
   const pfMac = createProxyFetch({
@@ -299,7 +332,7 @@ test('proxy resolution priority: (1) Env + NO_PROXY > (2) Ch5 customProxyUrl > (
       cb(null, 'ExceptionsList : <array> {\n  0 : objects.githubusercontent.com\n}\nHTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : 7895\n');
     },
   });
-  assert.equal((await pfMac.resolveProxyForUrl(LATEST_RELEASE_API))?.port, 7895);
+  assert.equal((await pfMac.resolveProxyForUrl(sampleUrl))?.port, 7895);
   assert.equal(await pfMac.resolveProxyForUrl('https://objects.githubusercontent.com/file'), null);
 
   // 4) No proxy anywhere -> falls back to directFetchFn
@@ -313,52 +346,25 @@ test('proxy resolution priority: (1) Env + NO_PROXY > (2) Ch5 customProxyUrl > (
       return { ok: true, status: 200, json: async () => ({ ok: true }) };
     },
   });
-  const directRes = await pfDirect(LATEST_RELEASE_API, { method: 'GET' });
+  const directRes = await pfDirect(sampleUrl, { method: 'GET' });
   assert.equal(directRes.status, 200);
   assert.equal(directCalls.length, 1);
 });
 
-test('UpdateService transparently routes checkForUpdates & 6MB binary download via 127.0.0.1 CONNECT proxy, verifies SHA-256, and blocks untrusted redirects', async (t) => {
+test('proxyFetch streams 6MB binary via 127.0.0.1 CONNECT proxy with Basic auth while UpdateService stays offline-disabled', async (t) => {
+  enableRemoteOutboundForTest(t);
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'prism-upd-proxy-e2e-'));
   t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
 
   const tlsPair = createTestTlsPair();
   const largePayload = crypto.randomBytes(6 * 1024 * 1024 + 12345);
   const payloadSha256 = crypto.createHash('sha256').update(largePayload).digest('hex');
-  const evilAttempted = [];
   const connectAuthorities = [];
   const authHeadersSeen = [];
 
-  // Mock target HTTPS origin (serves GitHub API, 302 redirect, and 6MB binary)
-  let redirectToEvil = false;
   const originServer = https.createServer({ key: tlsPair.key, cert: tlsPair.cert }, (req, res) => {
-    if (req.url === '/repos/RMvdesi/obsidian-prism/releases/latest') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({
-        tag_name: 'v9.9.9',
-        draft: false,
-        prerelease: false,
-        html_url: 'https://github.com/RMvdesi/obsidian-prism/releases/tag/v9.9.9',
-        assets: [{
-          name: 'obsidian-prism-installer.exe',
-          browser_download_url: 'https://github.com/RMvdesi/obsidian-prism/releases/download/v9.9.9/obsidian-prism-installer.exe',
-          digest: `sha256:${payloadSha256}`,
-        }],
-      }));
-      return;
-    }
-    if (req.url === '/RMvdesi/obsidian-prism/releases/download/v9.9.9/obsidian-prism-installer.exe') {
-      res.writeHead(302, {
-        Location: redirectToEvil
-          ? 'https://evil.example.com/malicious.exe'
-          : 'https://objects.githubusercontent.com/github-production-release-asset/999/obsidian-prism-installer.exe',
-      });
-      res.end();
-      return;
-    }
-    if (req.url === '/github-production-release-asset/999/obsidian-prism-installer.exe') {
+    if (req.url === '/github-production-release-asset/999/blob.bin') {
       res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(largePayload.length) });
-      // Stream in multiple chunks to verify chunked Web ReadableStream assembly
       const chunk = 256 * 1024;
       let offset = 0;
       const pushNext = () => {
@@ -377,7 +383,6 @@ test('UpdateService transparently routes checkForUpdates & 6MB binary download v
   const originAddr = await listenServer(originServer);
   t.after(() => closeServer(originServer));
 
-  // Mock 127.0.0.1 HTTP CONNECT proxy requiring Basic auth
   const expectedAuth = `Basic ${Buffer.from('proxyUser:s3cret#Pass', 'utf8').toString('base64')}`;
   const activeTunnelSockets = new Set();
   const proxyServer = http.createServer((_req, res) => {
@@ -391,11 +396,6 @@ test('UpdateService transparently routes checkForUpdates & 6MB binary download v
     authHeadersSeen.push(req.headers['proxy-authorization'] || '');
     if (req.headers['proxy-authorization'] !== expectedAuth) {
       clientSocket.end('HTTP/1.1 407 Proxy Authentication Required\r\n\r\n');
-      return;
-    }
-    if (String(req.url).split(':')[0].toLowerCase() === 'evil.example.com') {
-      evilAttempted.push(req.url);
-      clientSocket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
       return;
     }
     const targetSock = net.connect(originAddr.port, '127.0.0.1', () => {
@@ -423,63 +423,47 @@ test('UpdateService transparently routes checkForUpdates & 6MB binary download v
     await closeServer(proxyServer);
   });
 
-  const spawnCalls = [];
+  // 1) UpdateService stays strictly offline even with HTTPS_PROXY configured
   const svc = new UpdateService({
     platform: 'win32',
     currentVersion: '1.0.9-beta.2',
     tmpRoot,
-    spawnFn: (cmd, args, opts) => {
-      spawnCalls.push({ cmd, args, opts });
-      return { unref() {} };
-    },
     proxyOptions: {
       env: { HTTPS_PROXY: `http://proxyUser:s3cret%23Pass@127.0.0.1:${proxyAddr.port}` },
       tlsOptions: { ca: tlsPair.cert },
-      directFetchFn: () => { throw new Error('directFetchFn must not be called when HTTPS_PROXY is active'); },
     },
   });
-
-  // 1) Update check goes via CONNECT tunnel
   const chk = await svc.checkForUpdates({ force: true });
   assert.equal(chk.ok, true);
-  assert.equal(chk.hasUpdate, true);
-  assert.equal(chk.latestVersion, '9.9.9');
-  assert.equal(connectAuthorities[0], 'api.github.com:443');
-  assert.equal(authHeadersSeen[0], expectedAuth);
-
-  // 2) Full 6MB download across trusted 302 redirect + SHA-256 verification
+  assert.equal(chk.disabled, true);
+  assert.equal(chk.offline, true);
+  assert.equal(chk.hasUpdate, false);
   const appRes = await svc.applyReleaseUpdate({ confirm: true });
-  assert.equal(appRes.ok, true);
-  assert.equal(appRes.applied, true);
-  assert.equal(appRes.sha256, payloadSha256);
-  assert.equal(spawnCalls.length, 1);
-  const writtenBytes = fs.readFileSync(spawnCalls[0].cmd);
-  assert.equal(writtenBytes.length, largePayload.length);
-  assert.equal(crypto.createHash('sha256').update(writtenBytes).digest('hex'), payloadSha256);
-  assert.deepEqual(connectAuthorities.slice(1), ['github.com:443', 'objects.githubusercontent.com:443']);
+  assert.equal(appRes.ok, false);
+  assert.equal(appRes.error, 'updates_disabled_offline');
+  assert.deepEqual(connectAuthorities, [], 'UpdateService must make zero proxy connections offline');
 
-  // 3) Untrusted 302 redirect blocked BEFORE opening CONNECT to evil.example.com
-  redirectToEvil = true;
-  const svcEvil = new UpdateService({
-    platform: 'win32',
-    currentVersion: '1.0.9-beta.2',
-    tmpRoot,
-    proxyOptions: {
-      env: { HTTPS_PROXY: `http://proxyUser:s3cret%23Pass@127.0.0.1:${proxyAddr.port}` },
-      tlsOptions: { ca: tlsPair.cert },
-    },
+  // 2) createProxyFetch itself still streams 6MB via authenticated CONNECT tunnel when remote outbound is opted in
+  const pf = createProxyFetch({
+    env: { HTTPS_PROXY: `http://proxyUser:s3cret%23Pass@127.0.0.1:${proxyAddr.port}` },
+    tlsOptions: { ca: tlsPair.cert },
+    directFetchFn: () => { throw new Error('directFetchFn must not be called when HTTPS_PROXY is active'); },
   });
-  const evilRes = await svcEvil.applyReleaseUpdate({ confirm: true });
-  assert.equal(evilRes.ok, false);
-  assert.equal(evilRes.error, 'untrusted_redirect_url');
-  assert.deepEqual(evilAttempted, [], 'must never connect to untrusted redirect host through proxy');
+  const res = await pf('https://objects.githubusercontent.com/github-production-release-asset/999/blob.bin');
+  assert.equal(res.status, 200);
+  const receivedBuf = Buffer.from(await res.arrayBuffer());
+  assert.equal(receivedBuf.length, largePayload.length);
+  assert.equal(crypto.createHash('sha256').update(receivedBuf).digest('hex'), payloadSha256);
+  assert.deepEqual(connectAuthorities, ['objects.githubusercontent.com:443']);
+  assert.equal(authHeadersSeen[0], expectedAuth);
 });
 
-test('SOCKS5h proxy with auth works end-to-end and proxy failure errors redact credentials', async (t) => {
+test('SOCKS5h proxy with auth works end-to-end via proxyFetch and proxy failure errors redact credentials (UpdateService stays offline)', async (t) => {
+  enableRemoteOutboundForTest(t);
   const tlsPair = createTestTlsPair();
   const originServer = https.createServer({ key: tlsPair.key, cert: tlsPair.cert }, (_req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ tag_name: 'v1.0.0', draft: false, prerelease: false, assets: [] }));
+    res.end(JSON.stringify({ ok: true }));
   });
   const originAddr = await listenServer(originServer);
   t.after(() => closeServer(originServer));
@@ -558,33 +542,45 @@ test('SOCKS5h proxy with auth works end-to-end and proxy failure errors redact c
     await closeServer(socksServer);
   });
 
-  const svcOk = new UpdateService({
+  // UpdateService makes 0 SOCKS5h connections offline
+  const svcOffline = new UpdateService({
     currentVersion: '1.0.9-beta.2',
     proxyOptions: {
       env: { ALL_PROXY: `socks5h://socksUser:socksSecret!@127.0.0.1:${socksAddr.port}` },
       tlsOptions: { ca: tlsPair.cert },
     },
   });
-  const resOk = await svcOk.checkForUpdates({ force: true });
-  assert.equal(resOk.ok, true);
+  const offlineRes = await svcOffline.checkForUpdates({ force: true });
+  assert.equal(offlineRes.disabled, true);
+  assert.deepEqual(seenDomains, []);
+
+  // proxyFetch works over SOCKS5h with valid credentials
+  const pfOk = createProxyFetch({
+    env: { ALL_PROXY: `socks5h://socksUser:socksSecret!@127.0.0.1:${socksAddr.port}` },
+    tlsOptions: { ca: tlsPair.cert },
+  });
+  const resOk = await pfOk('https://api.github.com/ping');
+  assert.equal(resOk.status, 200);
   assert.deepEqual(seenDomains, ['api.github.com']);
 
-  // Bad SOCKS5 password -> fails with redacted error (no socksSecret! / socksUser leaked)
-  const svcBad = new UpdateService({
-    currentVersion: '1.0.9-beta.2',
-    proxyOptions: {
-      env: { ALL_PROXY: `socks5h://socksUser:wrongSecret99@127.0.0.1:${socksAddr.port}` },
-      tlsOptions: { ca: tlsPair.cert },
-    },
+  // Bad SOCKS5 password -> fails with redacted error (no wrongSecret99 / socksUser leaked)
+  const pfBad = createProxyFetch({
+    env: { ALL_PROXY: `socks5h://socksUser:wrongSecret99@127.0.0.1:${socksAddr.port}` },
+    tlsOptions: { ca: tlsPair.cert },
   });
-  const resBad = await svcBad.checkForUpdates({ force: true });
-  assert.equal(resBad.ok, false);
-  assert.equal(resBad.error.includes('wrongSecret99'), false);
-  assert.equal(resBad.error.includes('socksUser'), false);
-  assert.equal(svcBad.getStatus().lastError.includes('wrongSecret99'), false);
+  await assert.rejects(
+    () => pfBad('https://api.github.com/ping'),
+    (err) => {
+      const msg = String(err?.message || err || '');
+      assert.equal(msg.includes('wrongSecret99'), false);
+      assert.equal(msg.includes('socksUser'), false);
+      return true;
+    }
+  );
 });
 
 test('proxyFetch routes plain HTTP requests, blocks default redirects, and cleans up aborted transfers', async (t) => {
+  enableRemoteOutboundForTest(t);
   const seenRequests = [];
   const httpProxy = http.createServer((req, res) => {
     seenRequests.push({ url: req.url, auth: req.headers['proxy-authorization'] });
@@ -625,95 +621,24 @@ test('proxyFetch routes plain HTTP requests, blocks default redirects, and clean
   await assert.rejects(() => reader.read());
 });
 
-test('dlc-zip safeTrustedFetch routes through proxy without local DNS, strips auth on redirect, and blocks untrusted URLs', async (t) => {
-  const tlsPair = createTestTlsPair(['rmvdesi.github.io', 'objects.githubusercontent.com']);
-  const seenRequests = [];
-  const connectHosts = [];
-  let redirectEvil = false;
-
-  const originServer = https.createServer({ key: tlsPair.key, cert: tlsPair.cert }, (req, res) => {
-    seenRequests.push({ host: req.headers.host, url: req.url, auth: req.headers.authorization, cookie: req.headers.cookie });
-    if (req.url === '/obsidian-prism/dlc/pack.zip') {
-      res.writeHead(302, {
-        Location: redirectEvil
-          ? 'https://evil.example.com/bad.zip'
-          : 'https://objects.githubusercontent.com/dlc/pack-cdn.zip',
-      });
-      res.end();
-      return;
-    }
-    if (req.url === '/dlc/pack-cdn.zip') {
-      res.writeHead(200, { 'Content-Type': 'application/zip' });
-      res.end('PK-proxy-dlc-ok');
-      return;
-    }
-    res.writeHead(404);
-    res.end();
-  });
-  const originAddr = await listenServer(originServer);
-  t.after(() => closeServer(originServer));
-
-  const activeSockets = new Set();
+test('dlc-zip safeTrustedFetch fails closed offline with remote_dlc_disabled_offline even when proxy & remote outbound are configured', async (t) => {
+  enableRemoteOutboundForTest(t);
+  let connectAttempts = 0;
   const proxyServer = http.createServer((_req, res) => { res.writeHead(405); res.end(); });
-  proxyServer.on('connect', (req, clientSocket, head) => {
-    activeSockets.add(clientSocket);
-    clientSocket.once('close', () => activeSockets.delete(clientSocket));
-    connectHosts.push(req.url);
-    if (String(req.url).split(':')[0].toLowerCase() === 'evil.example.com') {
-      clientSocket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
-      return;
-    }
-    const target = net.connect(originAddr.port, '127.0.0.1', () => {
-      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-      if (head?.length) target.write(head);
-      target.pipe(clientSocket);
-      clientSocket.pipe(target);
-    });
-    activeSockets.add(target);
-    target.once('close', () => { activeSockets.delete(target); if (!clientSocket.destroyed) clientSocket.destroy(); });
-    clientSocket.once('close', () => { if (!target.destroyed) target.destroy(); });
-    target.on('error', () => clientSocket.destroy());
-    clientSocket.on('error', () => target.destroy());
+  proxyServer.on('connect', (_req, clientSocket) => {
+    connectAttempts += 1;
+    clientSocket.destroy();
   });
   const proxyAddr = await listenServer(proxyServer);
-  t.after(async () => {
-    for (const s of activeSockets) try { s.destroy(); } catch {}
-    await closeServer(proxyServer);
-  });
+  t.after(() => closeServer(proxyServer));
 
-  const failingDns = async () => { throw Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' }); };
   const proxyOpts = {
     env: { HTTPS_PROXY: `http://127.0.0.1:${proxyAddr.port}` },
     platform: 'linux',
     thoughtConfigFile: path.join(os.tmpdir(), 'nonexistent-thought-cfg.json'),
-    dnsLookup: failingDns,
-    tlsOptions: { ca: tlsPair.cert },
-    headers: { 'User-Agent': 'Obsidian-Prism-DlcManager', Authorization: 'Bearer secret', Cookie: 'sid=123' },
   };
 
-  // 1) Even with failing local DNS, active proxy sets allowUnresolvedForProxy and follows trusted CDN redirect while stripping Authorization/Cookie
-  const res = await safeTrustedFetch('https://rmvdesi.github.io/obsidian-prism/dlc/pack.zip', proxyOpts);
-  assert.equal(res.status, 200);
-  assert.equal(await res.text(), 'PK-proxy-dlc-ok');
-  assert.deepEqual(connectHosts, ['rmvdesi.github.io:443', 'objects.githubusercontent.com:443']);
-  assert.equal(seenRequests[0].auth, 'Bearer secret');
-  assert.equal(seenRequests[1].auth, undefined);
-  assert.equal(seenRequests[1].cookie, undefined);
-
-  // 2) Untrusted host and untrusted redirect are rejected BEFORE opening CONNECT tunnel
-  connectHosts.length = 0;
-  await assert.rejects(() => safeTrustedFetch('https://evil.example.com/pack.zip', proxyOpts), /untrusted_dlc_url/);
-  assert.deepEqual(connectHosts, []);
-
-  redirectEvil = true;
-  await assert.rejects(() => safeTrustedFetch('https://rmvdesi.github.io/obsidian-prism/dlc/pack.zip', proxyOpts), /untrusted_redirect_url/);
-  assert.deepEqual(connectHosts, ['rmvdesi.github.io:443']);
-
-  // 3) Without proxy, failing local DNS still rejects (no allowUnresolvedForProxy bypass)
-  await assert.rejects(
-    () => safeTrustedFetch('https://rmvdesi.github.io/obsidian-prism/dlc/pack.zip', {
-      env: {}, platform: 'linux', thoughtConfigFile: path.join(os.tmpdir(), 'nonexistent-thought-cfg.json'), dnsLookup: failingDns,
-    }),
-    /ENOTFOUND/
-  );
+  await assert.rejects(() => safeTrustedFetch('https://rmvdesi.github.io/obsidian-prism/dlc/pack.zip', proxyOpts), /remote_dlc_disabled_offline/);
+  await assert.rejects(() => safeTrustedFetch('https://evil.example.com/pack.zip', proxyOpts), /remote_dlc_disabled_offline/);
+  assert.equal(connectAttempts, 0, 'safeTrustedFetch must never open any network connection offline');
 });

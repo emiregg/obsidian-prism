@@ -8,6 +8,7 @@ import { PKG_VERSION, SIDEBAR_BINDING } from './constants.mjs';
 import { detectActiveThemeFromConfig } from './wallpaper-theme-rpc.mjs';
 import registry from '../channels/registry.cjs';
 import { refreshLegacyLlmState } from './prism-dock-actions.mjs';
+import { setActivePolicyConfigPath, getActivePolicyConfigPath } from '../security/path-guard.mjs';
 
 async function disposeService(service) {
   const dispose = service?.dispose || service?.close || service?.stop;
@@ -63,10 +64,33 @@ export class ChannelServiceManager {
     this._promptEnhancerStopped = false;
     this._composerDraftsStopped = false;
     this._disposing = false;
+    this._boundPolicyConfigPath = '';
+    this.syncActivePolicyConfigPath();
+  }
+
+  resolveActiveConfigPath() {
+    const cdp = this._getCdp?.();
+    if (typeof cdp?.CONFIG_PATH === 'string' && cdp.CONFIG_PATH.trim()) {
+      return path.resolve(cdp.CONFIG_PATH.trim());
+    }
+    if (typeof this._rootDir === 'string' && this._rootDir.trim()) {
+      return path.join(path.resolve(this._rootDir.trim()), 'config.json');
+    }
+    return '';
+  }
+
+  syncActivePolicyConfigPath() {
+    const cfgPath = this.resolveActiveConfigPath();
+    if (cfgPath) {
+      setActivePolicyConfigPath(cfgPath);
+      this._boundPolicyConfigPath = cfgPath;
+    }
+    return cfgPath;
   }
 
   setRootDir(dir) {
     this._rootDir = dir;
+    this.syncActivePolicyConfigPath();
     this.wallpaperStudioServer?.setRootDir?.(dir);
   }
 
@@ -94,6 +118,7 @@ export class ChannelServiceManager {
     this._suggesterStopped = false;
     this._promptEnhancerStopped = false;
     this._composerDraftsStopped = false;
+    this.syncActivePolicyConfigPath();
     if (this._rootDir) {
       try { refreshLegacyLlmState({ channelServices: this }, this._rootDir); } catch {}
     }
@@ -243,6 +268,7 @@ export class ChannelServiceManager {
       if (this._wallpaperStopped || typeof factory !== 'function') return null;
       const sidecarDataDir = this._sidecarDataDir || path.join(os.homedir(), '.gemini', 'antigravity', 'sidecar_data', 'obsidian-prism');
       const dlcDir = this._dlcDir || path.join(sidecarDataDir, 'dlc');
+      const activeConfigPath = this.syncActivePolicyConfigPath();
       const svc = factory({
         logger: (m) => this._log(m),
         rootDir: this._rootDir,
@@ -250,6 +276,7 @@ export class ChannelServiceManager {
         sidecarDataDir,
         baseDir: sidecarDataDir,
         dlcDir,
+        ...(activeConfigPath ? { policyConfigPath: activeConfigPath } : {}),
         ...(this._rootDir ? { legacyDlcDir: path.join(this._rootDir, 'dlc') } : {}),
         getActiveTheme: () => detectActiveThemeFromConfig(this._getCdp?.()),
       });
@@ -326,10 +353,12 @@ export class ChannelServiceManager {
       }
 
       if (this._sidebarStopped) return null;
+      const activeConfigPath = this.syncActivePolicyConfigPath();
       const svc = new Ctor({
         logger: (m) => this._log(m),
         hostAdapter,
         getLanguage: () => this._getCdp?.()?.readConfig?.()?.language || '',
+        ...(activeConfigPath ? { configPath: activeConfigPath } : {}),
       });
       this.sidebarService = svc;
       this._onSidebarServiceStarted?.(svc);
@@ -354,7 +383,12 @@ export class ChannelServiceManager {
     if (this.omniServer && this.omniServer.running) return this.omniServer;
     if (this._omniServerPromise) return this._omniServerPromise;
     this._omniServerPromise = (async () => {
-      const srv = new OmniServer({ rootDir: this._rootDir, execHooks: this._omniExecHooks });
+      const activeConfigPath = this.syncActivePolicyConfigPath();
+      const srv = new OmniServer({
+        rootDir: this._rootDir,
+        execHooks: this._omniExecHooks,
+        ...(activeConfigPath ? { configPath: activeConfigPath } : {}),
+      });
       await srv.start();
       this.omniServer = srv;
       this._onOmniServerStarted?.(srv);
@@ -453,5 +487,9 @@ export class ChannelServiceManager {
     }
     await this.stopSuggesterService();
     await this.stopPromptEnhancerService();
+    if (this._boundPolicyConfigPath && getActivePolicyConfigPath() === this._boundPolicyConfigPath) {
+      setActivePolicyConfigPath('');
+    }
+    this._boundPolicyConfigPath = '';
   }
 }

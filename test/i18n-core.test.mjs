@@ -450,7 +450,7 @@ test('settings-panel schema, scene presets, strict apiKey-stripping JSON export,
   assert.deepEqual(PRISM_SETTINGS_SCHEMA.ambientIntensity.allowed, ['0', '35', '70', '100']);
   assert.deepEqual(PRISM_SETTINGS_SCHEMA.thoughtView.allowed, ['immersive', 'bilingual']);
   assert.deepEqual(PRISM_SETTINGS_SCHEMA.omniModule.allowed, ['on', 'off']);
-  assert.equal(PRISM_SETTINGS_SCHEMA.omniModule.default, 'on');
+  assert.equal(PRISM_SETTINGS_SCHEMA.omniModule.default, 'off');
   assert.deepEqual(PRISM_SETTINGS_SCHEMA.linkTarget.allowed, ['builtin', 'external']);
   assert.equal(PRISM_SETTINGS_SCHEMA.linkTarget.default, 'builtin');
   assert.deepEqual(PRISM_SETTINGS_SCHEMA.sidebarStudio.allowed, ['on', 'off']);

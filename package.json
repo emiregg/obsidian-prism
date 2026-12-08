@@ -7,11 +7,11 @@
   "private": false,
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/RMvdesi/obsidian-prism.git"
+    "url": "git+https://github.com/emiregg/obsidian-prism.git"
   },
-  "homepage": "https://github.com/RMvdesi/obsidian-prism#readme",
+  "homepage": "https://github.com/emiregg/obsidian-prism#readme",
   "bugs": {
-    "url": "https://github.com/RMvdesi/obsidian-prism/issues"
+    "url": "https://github.com/emiregg/obsidian-prism/issues"
   },
   "engines": {
     "node": ">=22.0.0"

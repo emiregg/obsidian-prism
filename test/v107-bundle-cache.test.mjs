@@ -531,6 +531,7 @@ test('v107 A2-8: single-pass PrismDaemon.rebuildBundle cold hit parses .bundle-c
       sidebarStudio: 'on',
       hostLocalization: 'on',
       thoughtTranslate: 'ai',
+      inlineDiff: 'on',
     });
 
     const dCold = new PrismDaemon({

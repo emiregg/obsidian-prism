@@ -792,7 +792,7 @@ test('W5-4: 0 innerHTML, 0 :has(), pure ASCII CSS, 8-locale 0-CJK leak, 0 BOM/CR
   }
 
   // Channel 6 compiled payload <= 57,344 B
-  const report = cdp.getChannelBudgetReport(cdp.DEFAULT_CONFIG, { noDiskCache: true });
+  const report = cdp.getChannelBudgetReport({ ...cdp.DEFAULT_CONFIG, inlineDiff: 'on' }, { noDiskCache: true });
   const ch6 = report.channels.find((c) => c.id === 'inlineDiff');
   assert.ok(ch6 && ch6.bytes > 0 && ch6.bytes <= 57344, `inlineDiff compiled ${ch6?.bytes} B exceeds 57,344 B budget`);
 });

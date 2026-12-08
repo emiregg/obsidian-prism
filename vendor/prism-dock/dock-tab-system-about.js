@@ -22,9 +22,12 @@ function renderAbout(ct,ctx,H0){
   const ck=mkBt(d,t(ctx,'dock.sys.checkUpdate'),'check-update');
   const ap=mkBt(d,t(ctx,'dock.sys.applyUpdate'),'apply-update','dock-btn-primary',{disabled:true});
   ap.disabled=true;
+  const isOff=(r)=>Boolean(r&&(r.disabled||r.offline||r.error==='updates_disabled_offline'));
+  const markOff=()=>{ck.disabled=true;ck.setAttribute?.('disabled','');ap.disabled=true;ap.setAttribute?.('disabled','');uS.textContent='Offline fork \u2014 updates disabled';};
+  if(st.offline===true||st.updatesDisabled===true||ctx?.offline===true)markOff();
   const reqSeq=(Number(ct.__agAboutSeq)||0)+1;ct.__agAboutSeq=reqSeq;
-  ck.addEventListener('click',()=>{ct.__agAboutSeq++;ck.disabled=true;uS.textContent=t(ctx,'dock.sys.checkingUpdate');void cr(ctx,'check-update',{force:true,manual:true}).then((r)=>{ck.disabled=false;if(r?.ok){const hasU=Boolean(r.hasUpdate||r.hasUpdates||r.updateAvailable);ap.disabled=!hasU;if(hasU)ap.removeAttribute?.('disabled');else ap.setAttribute?.('disabled','');uS.textContent=hasU?t(ctx,'dock.sys.updateAvailable')+(r.latestVersion?`: v${r.latestVersion}`:''):t(ctx,'dock.sys.upToDate');}else{const h=er(ctx,r||{code:'network_unreachable'});uS.textContent=h?.what||t(ctx,'dock.sys.updateCheckFail');}}).catch((e)=>{ck.disabled=false;er(ctx,e);});});
-  ap.addEventListener('click',()=>{ap.disabled=true;void cr(ctx,'apply-update',{confirm:true}).then((r)=>{ap.disabled=false;r?.ok?ctx?.toast?.(t(ctx,'dock.sys.updateApplied'),'ok'):er(ctx,r||{code:'unknown_error'});}).catch((e)=>{ap.disabled=false;er(ctx,e);});});
+  ck.addEventListener('click',()=>{if(ck.disabled)return;ct.__agAboutSeq++;ck.disabled=true;uS.textContent=t(ctx,'dock.sys.checkingUpdate');void cr(ctx,'check-update',{force:true,manual:true}).then((r)=>{if(isOff(r)){markOff();return;}ck.disabled=false;if(r?.ok){const hasU=Boolean(r.hasUpdate||r.hasUpdates||r.updateAvailable);ap.disabled=!hasU;if(hasU)ap.removeAttribute?.('disabled');else ap.setAttribute?.('disabled','');uS.textContent=hasU?t(ctx,'dock.sys.updateAvailable')+(r.latestVersion?`: v${r.latestVersion}`:''):t(ctx,'dock.sys.upToDate');}else{const h=er(ctx,r||{code:'network_unreachable'});uS.textContent=h?.what||t(ctx,'dock.sys.updateCheckFail');}}).catch((e)=>{ck.disabled=false;er(ctx,e);});});
+  ap.addEventListener('click',()=>{if(ap.disabled)return;ap.disabled=true;void cr(ctx,'apply-update',{confirm:true}).then((r)=>{if(isOff(r)){markOff();return;}ap.disabled=false;r?.ok?ctx?.toast?.(t(ctx,'dock.sys.updateApplied'),'ok'):er(ctx,r||{code:'unknown_error'});}).catch((e)=>{ap.disabled=false;er(ctx,e);});});
   const nb=mkBt(d,t(ctx,'dock.ai.openNativeSettings'),'host-bridge-open-settings');
   nb.addEventListener('click',()=>void cd(ctx,'host-bridge-open-settings',{}).then((r)=>{if(!r?.ok)er(ctx,r||{code:'host_bridge_unavailable'});}).catch((e)=>er(ctx,e)));
   const ub=mk(d,'button','dock-btn dock-btn-quiet dock-btn-danger',t(ctx,'dock.sys.uninstallPlugin'),{type:'button','data-dock-action':'uninstall-plugin'});
@@ -41,7 +44,6 @@ function renderAbout(ct,ctx,H0){
     mk(d,'div','dock-ack-box','',{'data-dock-section':'acknowledgements','data-field-id':'acknowledgements'},[mk(d,'div','dock-section-sub',t(ctx,'dock.sys.ackTitle')),mk(d,'p','dock-muted','Obsidian Prism (GPL-3.0-only) · RMvdesi/prism-periodic-console (GPL-3.0)')]),
     mk(d,'div','dock-footer-quiet','',{'data-ag-prism-managed-hide':'uninstall'},[ub]),
   ]));
-  void cr(ctx,'update-status',{version:ver,channel:st?.config?.updateChannel==='beta'?'beta':'stable'}).then((r)=>{if(ct.__agAboutSeq!==reqSeq||!r||r.ok===false)return;const hasU=Boolean(r.hasUpdate||r.hasUpdates||r.updateAvailable);ap.disabled=!hasU;if(hasU){ap.removeAttribute?.('disabled');uS.textContent=t(ctx,'dock.sys.updateAvailable')+(r.latestVersion?`: v${r.latestVersion}`:'');}else ap.setAttribute?.('disabled','');}).catch(()=>{});
 }
 const ASRCH='sys-about|about-version|about-version|aboutTitle|version credits gpl|;sys-check-update|about-version|about-version|checkUpdate|update upgrade|update;sys-host-settings|about-version|host-bridge-open-settings|hostSettings|host settings native|;sys-acknowledgements|acknowledgements|acknowledgements|ackTitle|credits license gpl acknowledgements|;sys-uninstall|about-version|about-version|uninstallPlugin|uninstall remove|uninstall'.split(';');
 function getAboutSearchItems(ctx){

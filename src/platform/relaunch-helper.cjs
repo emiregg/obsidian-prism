@@ -12,7 +12,7 @@ const {
   assertSafeRegularFileSync,
   writeFileAtomicNoSymlinkSync,
 } = require('../utils/fs-safe.cjs');
-const { isEligibleTarget, isSwarmSidecarUrl } = require('../cdp/transport.cjs');
+const { isEligibleTarget, isSwarmSidecarUrl, isLoopbackWsUrl, assertLoopbackWsUrl } = require('../cdp/transport.cjs');
 const { parseWindowsTasklistCsv } = require('./process-probe.cjs');
 const { CDP_OPT_IN_SWITCH, isAntigravityShortcutTarget } = require('./shortcut-flags.cjs');
 const {
@@ -122,7 +122,7 @@ async function restoreAntigravityRunInBackground(appStoragePath, suspendState, o
 }
 
 function isAntigravityCdpCloseTarget(target) {
-  if (!target || !target.webSocketDebuggerUrl) return false;
+  if (!target || !isLoopbackWsUrl(target.webSocketDebuggerUrl)) return false;
   const url = String(target.url || '').trim();
   const title = String(target.title || '').trim();
   if (!url) return false;
@@ -147,8 +147,11 @@ async function requestLoopbackCdpBrowserClose(cdpPort, opts = {}) {
     const controller = new AbortController();
     const fetchTimer = setTimeout(() => controller.abort(), Math.min(1500, timeoutMs));
     try {
-      const res = await fetchImpl(`http://127.0.0.1:${port}${endpointPath}`, { signal: controller.signal });
-      if (!res || !res.ok) return null;
+      const res = await fetchImpl(`http://127.0.0.1:${port}${endpointPath}`, {
+        redirect: 'error',
+        signal: controller.signal,
+      });
+      if (!res || !res.ok || res.redirected || (typeof res.status === 'number' && res.status !== 200)) return null;
       return await res.json();
     } catch {
       return null;
@@ -166,7 +169,12 @@ async function requestLoopbackCdpBrowserClose(cdpPort, opts = {}) {
     return false;
   }
 
-  const wsUrl = String(versionInfo.webSocketDebuggerUrl).trim();
+  let wsUrl;
+  try {
+    wsUrl = assertLoopbackWsUrl(versionInfo.webSocketDebuggerUrl);
+  } catch {
+    return false;
+  }
   return new Promise((resolve) => {
     let settled = false;
     let sent = false;

@@ -95,23 +95,17 @@ final class WatcherApp {
     static func writeResult(outFile: String?, ok: Bool, message: String, pages: [String]?) {
         guard let outFile = outFile, !outFile.isEmpty else { return }
         var obj: [String: JsonValue] = ["ok": .bool(ok), "message": .string(message)]
-        if let pages = pages {
-            obj["pages"] = .array(pages.map { .string($0) })
-        }
-        let text = MiniJson.stringify(.object(obj), pretty: true) + "\n"
-        try? text.write(toFile: outFile, atomically: true, encoding: .utf8)
+        if let pages = pages { obj["pages"] = .array(pages.map { .string($0) }) }
+        try? (MiniJson.stringify(.object(obj), pretty: true) + "\n").write(toFile: outFile, atomically: true, encoding: .utf8)
     }
 
     private func readPidFile() -> Int32? {
-        guard let text = try? String(contentsOfFile: pidFile, encoding: .utf8) else { return nil }; let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let pid = Int32(trimmed), pid > 0 { return pid }
-        return nil
+        guard let text = try? String(contentsOfFile: pidFile, encoding: .utf8), let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 0 else { return nil }
+        return pid
     }
 
     private func releasePidFile(selfPid: Int32) {
-        if let current = readPidFile(), current == selfPid {
-            try? FileManager.default.removeItem(atPath: pidFile)
-        }
+        if readPidFile() == selfPid { try? FileManager.default.removeItem(atPath: pidFile) }
     }
 
     func runOnce(overridePort: Int?, outFile: String?) -> Int32 {
@@ -128,7 +122,7 @@ final class WatcherApp {
             }
             let onceCfg = CdpHelper.readConfig(baseDir: baseDir, manifest: manifest)
             let expr = try CdpHelper.buildInjectExpression(baseDir: baseDir, manifest: manifest)
-            let omniExpr = CdpHelper.buildOmniClientExpression(baseDir: baseDir, manifest: manifest)
+            let omniExpr = CdpHelper.shouldEnableOmni(onceCfg) ? CdpHelper.buildOmniClientExpression(baseDir: baseDir, cfg: onceCfg) : ""
             let thoughtExpr = CdpHelper.shouldEnableThought(onceCfg) ? CdpHelper.buildThoughtExpression(baseDir: baseDir, cfg: onceCfg) : ""
             let inlineDiffExpr = CdpHelper.buildInlineDiffExpression(baseDir: baseDir, cfg: onceCfg)
             let runtimeChannels = RuntimeChannelFallback.loadEnabledExpressions(baseDir: baseDir, cfg: onceCfg)
@@ -221,12 +215,8 @@ final class WatcherApp {
     }
 
     private func firstChangedFile(oldStamp: [String: String], newStamp: [String: String]) -> String? {
-        for (k, v) in newStamp {
-            if oldStamp[k] != v { return k }
-        }
-        for k in oldStamp.keys where newStamp[k] == nil {
-            return k
-        }
+        for (k, v) in newStamp where oldStamp[k] != v { return k }
+        for k in oldStamp.keys where newStamp[k] == nil { return k }
         return nil
     }
 
@@ -274,7 +264,7 @@ final class WatcherApp {
             stateLock.lock(); if fallbackScriptsLoaded { stateLock.unlock(); return }; stateLock.unlock()
             guard let m = try? PluginManifest.load(baseDir: self.baseDir), let expr = try? CdpHelper.buildInjectExpression(baseDir: self.baseDir, manifest: m) else { return }
             let cfg = CdpHelper.readConfig(baseDir: self.baseDir, manifest: m)
-            let omni = CdpHelper.buildOmniClientExpression(baseDir: self.baseDir, manifest: m)
+            let omni = CdpHelper.shouldEnableOmni(cfg) ? CdpHelper.buildOmniClientExpression(baseDir: self.baseDir, cfg: cfg) : ""
             let thought = CdpHelper.shouldEnableThought(cfg) ? CdpHelper.buildThoughtExpression(baseDir: self.baseDir, cfg: cfg) : ""
             let diff = CdpHelper.buildInlineDiffExpression(baseDir: self.baseDir, cfg: cfg)
             let rt = RuntimeChannelFallback.loadEnabledExpressions(baseDir: self.baseDir, cfg: cfg)
@@ -292,24 +282,14 @@ final class WatcherApp {
         var shouldExit = false
         let exitLock = NSLock()
         let requestExit = {
-            exitLock.lock()
-            let already = shouldExit
-            shouldExit = true
-            exitLock.unlock()
-            if !already {
-                exitSem.signal()
-            }
+            exitLock.lock(); let already = shouldExit; shouldExit = true; exitLock.unlock()
+            if !already { exitSem.signal() }
         }
-        let isExiting: () -> Bool = {
-            exitLock.lock()
-            let v = shouldExit
-            exitLock.unlock()
-            return v
-        }
+        let isExiting: () -> Bool = { exitLock.lock(); let v = shouldExit; exitLock.unlock(); return v }
 
         signal(SIGTERM, SIG_IGN)
         signal(SIGINT, SIG_IGN)
-        let sigQueue = DispatchQueue(label: "io.github.rmvdesi.obsidian-prism.signals")
+        let sigQueue = DispatchQueue(label: "io.github.emiregg.obsidian-prism.signals")
         let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: sigQueue)
         termSource.setEventHandler(handler: requestExit)
         termSource.resume()
@@ -334,8 +314,9 @@ final class WatcherApp {
                 RuntimeChannelFallback.removeAllScripts(entry.session, scriptIds: &entry.runtimeChannelScriptIds)
                 return mainVal
             }
-            entry.omniScriptId = replaceDocScript(entry.session, entry.omniScriptId, omniExprToUse)
+            let hadOmni = (entry.omniScriptId?.isEmpty == false); entry.omniScriptId = replaceDocScript(entry.session, entry.omniScriptId, omniExprToUse)
             if !omniExprToUse.isEmpty { _ = try? entry.session.evaluate(omniExprToUse, awaitPromise: false) }
+            else if hadOmni { _ = try? entry.session.evaluate(CdpHelper.omniRemoveExpression, awaitPromise: false) }
             let hadThought = (entry.thoughtScriptId?.isEmpty == false); entry.thoughtScriptId = replaceDocScript(entry.session, entry.thoughtScriptId, thoughtExprToUse)
             if !thoughtExprToUse.isEmpty { _ = try? entry.session.evaluate(thoughtExprToUse, awaitPromise: false) }
             else if hadThought { _ = try? entry.session.evaluate(CdpHelper.thoughtRemoveExpression, awaitPromise: false) }
@@ -481,7 +462,7 @@ final class WatcherApp {
             }
         }
 
-        let reloadQueue = DispatchQueue(label: "io.github.rmvdesi.obsidian-prism.reload")
+        let reloadQueue = DispatchQueue(label: "io.github.emiregg.obsidian-prism.reload")
         var pendingReloadWork: DispatchWorkItem?
         var pendingChangedHint: String?
 
@@ -494,15 +475,16 @@ final class WatcherApp {
             do {
                 let nextManifest = try PluginManifest.load(baseDir: self.baseDir)
                 let nextCfg = CdpHelper.readConfig(baseDir: self.baseDir, manifest: nextManifest); let nextExpr = try CdpHelper.buildInjectExpression(baseDir: self.baseDir, manifest: nextManifest)
-                let nextOmniExpr = CdpHelper.buildOmniClientExpression(baseDir: self.baseDir, manifest: nextManifest); let nextInlineDiffExpr = CdpHelper.buildInlineDiffExpression(baseDir: self.baseDir, cfg: nextCfg)
+                let nextOmniExpr = CdpHelper.shouldEnableOmni(nextCfg) ? CdpHelper.buildOmniClientExpression(baseDir: self.baseDir, cfg: nextCfg) : ""; let nextInlineDiffExpr = CdpHelper.buildInlineDiffExpression(baseDir: self.baseDir, cfg: nextCfg)
                 let nextThoughtExpr = CdpHelper.shouldEnableThought(nextCfg) ? CdpHelper.buildThoughtExpression(baseDir: self.baseDir, cfg: nextCfg) : ""; let nextRuntimeChannels = RuntimeChannelFallback.loadEnabledExpressions(baseDir: self.baseDir, cfg: nextCfg)
                 let fastCfgExpr: String? = (changedName as NSString).lastPathComponent.caseInsensitiveCompare("config.json") == .orderedSame ? CdpHelper.buildConfigRefreshExpression(baseDir: self.baseDir, manifest: nextManifest) : nil
-                stateLock.lock(); let prevThoughtExpr = currentThoughtExpr, prevInlineDiffExpr = currentInlineDiffExpr, prevRuntimeChannels = currentRuntimeChannels
+                stateLock.lock(); let prevOmniExpr = currentOmniExpr, prevThoughtExpr = currentThoughtExpr, prevInlineDiffExpr = currentInlineDiffExpr, prevRuntimeChannels = currentRuntimeChannels
                 manifest = nextManifest; currentExpr = nextExpr; currentOmniExpr = nextOmniExpr; currentThoughtExpr = nextThoughtExpr; currentInlineDiffExpr = nextInlineDiffExpr; currentRuntimeChannels = nextRuntimeChannels
                 fallbackScriptsLoaded = true; let entries = Array(attached.values); stateLock.unlock()
                 var n = 0; for entry in entries {
                     if let fastExpr = fastCfgExpr {
-                        entry.scriptId = replaceDocScript(entry.session, entry.scriptId, nextExpr); entry.omniScriptId = replaceDocScript(entry.session, entry.omniScriptId, nextOmniExpr)
+                        entry.scriptId = replaceDocScript(entry.session, entry.scriptId, nextExpr)
+                        let hadOmni = (entry.omniScriptId?.isEmpty == false) || !prevOmniExpr.isEmpty; entry.omniScriptId = replaceDocScript(entry.session, entry.omniScriptId, nextOmniExpr)
                         let hadThought = (entry.thoughtScriptId?.isEmpty == false) || !prevThoughtExpr.isEmpty; entry.thoughtScriptId = replaceDocScript(entry.session, entry.thoughtScriptId, nextThoughtExpr)
                         let hadInlineDiff = (entry.inlineDiffScriptId?.isEmpty == false) || !prevInlineDiffExpr.isEmpty; entry.inlineDiffScriptId = replaceDocScript(entry.session, entry.inlineDiffScriptId, nextInlineDiffExpr)
                         var prevRuntimeIds = RuntimeChannelFallback.syncNewDocScripts(entry.session, scriptIds: &entry.runtimeChannelScriptIds, enabledExprs: nextRuntimeChannels); for k in prevRuntimeChannels.keys { prevRuntimeIds.insert(k) }
@@ -510,7 +492,7 @@ final class WatcherApp {
                         let fastRes = try? entry.session.evaluate(entryFastExpr, awaitPromise: false); let fastRefreshed = fastRes?.objectValue?["refreshed"]?.boolValue == true; if !fastRefreshed && entryAck > 0 { entry.updatePendingAckEpoch(entryAck) }
                         let mainOk = fastRefreshed || ((try? entry.session.evaluate(nextExpr, awaitPromise: false)) != nil)
                         if mainOk {
-                            if !nextOmniExpr.isEmpty { _ = try? entry.session.evaluate(nextOmniExpr, awaitPromise: false) }
+                            if !nextOmniExpr.isEmpty { _ = try? entry.session.evaluate(nextOmniExpr, awaitPromise: false) } else if hadOmni { _ = try? entry.session.evaluate(CdpHelper.omniRemoveExpression, awaitPromise: false) }
                             if !nextThoughtExpr.isEmpty { _ = try? entry.session.evaluate(nextThoughtExpr, awaitPromise: false) } else if hadThought { _ = try? entry.session.evaluate(CdpHelper.thoughtRemoveExpression, awaitPromise: false) }
                             if !nextInlineDiffExpr.isEmpty { _ = try? entry.session.evaluate(nextInlineDiffExpr, awaitPromise: false) } else if hadInlineDiff { _ = try? entry.session.evaluate(CdpHelper.inlineDiffRemoveExpression, awaitPromise: false) }
                             RuntimeChannelFallback.evaluateSynced(entry.session, baseDir: self.baseDir, enabledExprs: nextRuntimeChannels, previouslyMounted: prevRuntimeIds); n += 1
@@ -811,17 +793,9 @@ final class WatcherApp {
     }
 
     private func isTempSandboxDir(_ dir: String) -> Bool {
-        let std = URL(fileURLWithPath: dir).standardizedFileURL.path
-        let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).standardizedFileURL.path
-        if std == "/tmp" || std.hasPrefix("/tmp/") || std == "/private/tmp" || std.hasPrefix("/private/tmp/") {
-            return true
-        }
-        if !tmp.isEmpty {
-            let cleanTmp = tmp.hasSuffix("/") ? String(tmp.dropLast()) : tmp
-            if std == cleanTmp || std.hasPrefix(cleanTmp + "/") {
-                return true
-            }
-        }
+        let std = URL(fileURLWithPath: dir).standardizedFileURL.path, tmp = URL(fileURLWithPath: NSTemporaryDirectory()).standardizedFileURL.path
+        if std == "/tmp" || std.hasPrefix("/tmp/") || std == "/private/tmp" || std.hasPrefix("/private/tmp/") { return true }
+        if !tmp.isEmpty { let cleanTmp = tmp.hasSuffix("/") ? String(tmp.dropLast()) : tmp; if std == cleanTmp || std.hasPrefix(cleanTmp + "/") { return true } }
         return false
     }
 
@@ -829,8 +803,7 @@ final class WatcherApp {
         let deadline = Date().addingTimeInterval(seconds)
         while Date() < deadline {
             if isExiting() { return true }
-            let rem = deadline.timeIntervalSinceNow
-            if rem <= 0 { break }
+            let rem = deadline.timeIntervalSinceNow; if rem <= 0 { break }
             Thread.sleep(forTimeInterval: min(0.25, rem))
         }
         return isExiting()

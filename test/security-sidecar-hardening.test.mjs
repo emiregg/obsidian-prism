@@ -770,214 +770,45 @@ test('security-sidecar 3: sidebar-service disables pick-folder in sandboxMode, r
   }
 });
 
-test('security-sidecar 4: update-service verifies SHA-256 in memory before disk write, cancels non-OK bodies, matches SHA256SUMS case-insensitively & guards spawn errors', async (t) => {
-  const { UpdateService } = await importRel('sidecars/daemon/update-service.mjs');
+test('security-sidecar 4: update-service fails closed offline with zero fetches, zero disk writes & zero installer spawns', async (t) => {
+  const { UpdateService, TRUSTED_RELEASE_HOSTS, LATEST_RELEASE_API } = await importRel('sidecars/daemon/update-service.mjs');
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-prism-sec-upd-'));
   t.after(() => {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   });
 
-  // 1) Tampered binary fails SHA-256 in memory BEFORE touching disk or calling spawnFn
-  {
-    const expectedSha = 'a'.repeat(64);
-    const badPayload = Buffer.from('tampered-installer-binary');
-    const svc = new UpdateService({
-      currentVersion: '1.0.5',
-      platform: 'win32',
-      tmpRoot,
-      fetchFn: async (url) => {
-        if (String(url).includes('/releases/latest')) {
-          return {
-            ok: true,
-            status: 200,
-            headers: new Map(),
-            json: async () => ({
-              tag_name: 'v1.0.6',
-              draft: false,
-              prerelease: false,
-              html_url: 'https://github.com/RMvdesi/obsidian-prism/releases/tag/v1.0.6',
-              assets: [
-                {
-                  name: 'obsidian-prism-installer.exe',
-                  browser_download_url: 'https://github.com/RMvdesi/obsidian-prism/releases/download/v1.0.6/obsidian-prism-installer.exe',
-                  digest: `sha256:${expectedSha}`,
-                },
-              ],
-            }),
-          };
-        }
-        return {
-          ok: true,
-          status: 200,
-          headers: new Map(),
-          arrayBuffer: async () => badPayload.buffer.slice(badPayload.byteOffset, badPayload.byteOffset + badPayload.byteLength),
-        };
-      },
-      spawnFn: () => {
-        throw new Error('spawnFn must NEVER be called on sha256_mismatch');
-      },
-    });
-    const res = await svc.applyReleaseUpdate({ confirm: true });
-    assert.equal(res.ok, false);
-    assert.equal(res.error, 'sha256_mismatch');
-    assert.deepEqual(
-      fs.readdirSync(tmpRoot),
-      [],
-      'Untrusted payload must fail SHA-256 in memory before creating temp dir or writing .exe'
-    );
-  }
+  assert.deepEqual(TRUSTED_RELEASE_HOSTS, []);
+  assert.equal(LATEST_RELEASE_API, '');
 
-  // 2) Non-OK SHA256SUMS and download responses cancel response bodies
-  {
-    let shaCanceled = false;
-    const svcShaErr = new UpdateService({
-      currentVersion: '1.0.5',
-      platform: 'win32',
-      tmpRoot,
-      fetchFn: async (url) => {
-        if (String(url).includes('/releases/latest')) {
-          return {
-            ok: true,
-            status: 200,
-            headers: new Map(),
-            json: async () => ({
-              tag_name: 'v1.0.6',
-              draft: false,
-              prerelease: false,
-              html_url: 'https://github.com/RMvdesi/obsidian-prism/releases/tag/v1.0.6',
-              assets: [
-                {
-                  name: 'obsidian-prism-installer.exe',
-                  browser_download_url: 'https://github.com/RMvdesi/obsidian-prism/releases/download/v1.0.6/obsidian-prism-installer.exe',
-                },
-                {
-                  name: 'SHA256SUMS.txt',
-                  browser_download_url: 'https://github.com/RMvdesi/obsidian-prism/releases/download/v1.0.6/SHA256SUMS.txt',
-                },
-              ],
-            }),
-          };
-        }
-        return {
-          ok: false,
-          status: 503,
-          headers: new Map(),
-          body: { cancel: async () => { shaCanceled = true; } },
-        };
-      },
-    });
-    const shaErrRes = await svcShaErr.applyReleaseUpdate({ confirm: true });
-    assert.equal(shaErrRes.ok, false);
-    assert.equal(shaErrRes.error, 'sha256sums_http_503');
-    assert.equal(shaCanceled, true, 'Non-OK SHA256SUMS response body must be canceled');
+  let fetchCalls = 0;
+  let spawnCalls = 0;
+  const svc = new UpdateService({
+    currentVersion: '1.0.5',
+    platform: 'win32',
+    tmpRoot,
+    fetchFn: async () => {
+      fetchCalls += 1;
+      throw new Error('fetchFn must NEVER be called offline');
+    },
+    spawnFn: () => {
+      spawnCalls += 1;
+      throw new Error('spawnFn must NEVER be called offline');
+    },
+  });
 
-    let dlCanceled = false;
-    const svcDlErr = new UpdateService({
-      currentVersion: '1.0.5',
-      platform: 'win32',
-      tmpRoot,
-      fetchFn: async (url) => {
-        if (String(url).includes('/releases/latest')) {
-          return {
-            ok: true,
-            status: 200,
-            headers: new Map(),
-            json: async () => ({
-              tag_name: 'v1.0.6',
-              draft: false,
-              prerelease: false,
-              html_url: 'https://github.com/RMvdesi/obsidian-prism/releases/tag/v1.0.6',
-              assets: [
-                {
-                  name: 'obsidian-prism-installer.exe',
-                  browser_download_url: 'https://github.com/RMvdesi/obsidian-prism/releases/download/v1.0.6/obsidian-prism-installer.exe',
-                  digest: `sha256:${'b'.repeat(64)}`,
-                },
-              ],
-            }),
-          };
-        }
-        return {
-          ok: false,
-          status: 502,
-          headers: new Map(),
-          body: { cancel: async () => { dlCanceled = true; } },
-        };
-      },
-    });
-    const dlErrRes = await svcDlErr.applyReleaseUpdate({ confirm: true });
-    assert.equal(dlErrRes.ok, false);
-    assert.equal(dlErrRes.error, 'download_http_502');
-    assert.equal(dlCanceled, true, 'Non-OK download response body must be canceled');
-  }
+  const chk = await svc.checkForUpdates({ force: true });
+  assert.equal(chk.ok, true);
+  assert.equal(chk.disabled, true);
+  assert.equal(chk.offline, true);
+  assert.equal(chk.hasUpdate, false);
 
-  // 3) Case-insensitive SHA256SUMS asset name match + spawn child error listener prevents crash
-  {
-    const goodPayload = Buffer.from('MZ-valid-installer-payload');
-    const goodSha = crypto.createHash('sha256').update(goodPayload).digest('hex');
-    const fakeChild = new EventEmitter();
-    fakeChild.unref = () => {};
-    let spawnedExe = '';
-
-    const svcOk = new UpdateService({
-      currentVersion: '1.0.5',
-      platform: 'win32',
-      tmpRoot,
-      fetchFn: async (url) => {
-        const s = String(url);
-        if (s.includes('/releases/latest')) {
-          return {
-            ok: true,
-            status: 200,
-            headers: new Map(),
-            json: async () => ({
-              tag_name: 'v1.0.6',
-              draft: false,
-              prerelease: false,
-              html_url: 'https://github.com/RMvdesi/obsidian-prism/releases/tag/v1.0.6',
-              assets: [
-                {
-                  name: 'obsidian-prism-installer.exe',
-                  browser_download_url: 'https://github.com/RMvdesi/obsidian-prism/releases/download/v1.0.6/obsidian-prism-installer.exe',
-                },
-                {
-                  name: 'SHA256SUMS.txt',
-                  browser_download_url: 'https://github.com/RMvdesi/obsidian-prism/releases/download/v1.0.6/SHA256SUMS.txt',
-                },
-              ],
-            }),
-          };
-        }
-        if (s.includes('SHA256SUMS.txt')) {
-          const sumsBuf = Buffer.from(`${goodSha.toUpperCase()}  OBSIDIAN-PRISM-INSTALLER.EXE\n`, 'utf8');
-          return {
-            ok: true,
-            status: 200,
-            headers: new Map(),
-            arrayBuffer: async () => sumsBuf.buffer.slice(sumsBuf.byteOffset, sumsBuf.byteOffset + sumsBuf.byteLength),
-          };
-        }
-        return {
-          ok: true,
-          status: 200,
-          headers: new Map(),
-          arrayBuffer: async () => goodPayload.buffer.slice(goodPayload.byteOffset, goodPayload.byteOffset + goodPayload.byteLength),
-        };
-      },
-      spawnFn: (exe) => {
-        spawnedExe = exe;
-        return fakeChild;
-      },
-    });
-
-    const okRes = await svcOk.applyReleaseUpdate({ confirm: true });
-    assert.equal(okRes.ok, true);
-    assert.equal(okRes.sha256Verified, true);
-    assert.equal(okRes.sha256, goodSha);
-    assert.ok(spawnedExe.endsWith('obsidian-prism-installer.exe'));
-    assert.ok(fakeChild.listenerCount('error') >= 1, 'spawn child must attach an error listener');
-    assert.doesNotThrow(() => fakeChild.emit('error', new Error('simulated spawn ENOENT')));
-  }
+  const res = await svc.applyReleaseUpdate({ confirm: true });
+  assert.equal(res.ok, false);
+  assert.equal(res.applied, false);
+  assert.equal(res.error, 'updates_disabled_offline');
+  assert.equal(fetchCalls, 0);
+  assert.equal(spawnCalls, 0);
+  assert.deepEqual(fs.readdirSync(tmpRoot), [], 'Offline updater must never write temp files or installers');
 });
 
 test('security-sidecar 5: inject.js isolates injectOnce errors (preserving Channel 5), enforces fail-closed mainFrame context & dynamically adds SIDEBAR_BINDING on hot toggle', async () => {
@@ -1436,7 +1267,7 @@ test('security-sidecar 6: red-team hardening for NT device/mixed-slash UNC white
     assert.equal(pdfRes.statusCode, 200);
     assert.equal(pdfRes.headers['content-security-policy'], undefined, '/stream for .pdf must not force sandbox CSP');
 
-    // Sandbox HTML route (/sandbox/<tok>/<mountId>/page.html) must enforce strict opaque-origin sandbox CSP without default-src none
+    // Sandbox HTML route (/sandbox/<tok>/<mountId>/page.html) must enforce tightened offline opaque-origin sandbox CSP
     const htmlFile = path.join(tmpDir, 'page.html');
     const initResp = await httpGet(`${info.baseUrl}/sandbox-init?token=${info.token}&path=${encodeURIComponent(htmlFile)}`);
     assert.equal(initResp.statusCode, 200);
@@ -1444,11 +1275,14 @@ test('security-sidecar 6: red-team hardening for NT device/mixed-slash UNC white
     const sbResp = await httpGet(initJson.sandboxUrl);
     assert.equal(sbResp.statusCode, 200);
     const sbCsp = String(sbResp.headers['content-security-policy'] || '');
-    assert.equal(sbCsp.includes("default-src 'none'"), false, 'Isolated /sandbox/ HTML must not set default-src none CSP');
+    assert.equal(sbCsp.includes('allow-scripts'), false, 'Isolated /sandbox/ HTML must omit allow-scripts in strict offline mode');
+    assert.equal(sbCsp.includes("script-src 'none'"), true, 'Isolated /sandbox/ HTML must enforce script-src none in offline CSP');
+    assert.equal(sbCsp.includes("default-src 'none'"), true, 'Isolated /sandbox/ HTML must enforce default-src none in offline CSP');
+    assert.equal(sbCsp.includes("img-src 'self' data: blob:"), true, 'Isolated /sandbox/ HTML must restrict img-src to self/data/blob');
     assert.equal(
       sbCsp,
-      "sandbox allow-scripts; connect-src 'none'; form-action 'none'; navigate-to 'none'",
-      'Isolated /sandbox/ HTML must enforce strict opaque-origin sandbox CSP'
+      "sandbox; default-src 'none'; script-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; navigate-to 'none'",
+      'Isolated /sandbox/ HTML must enforce tightened offline inert opaque-origin sandbox CSP'
     );
   }
 
@@ -1490,7 +1324,7 @@ test('security-sidecar 6: red-team hardening for NT device/mixed-slash UNC white
     assert.equal(domHtml.stage.querySelector('.wb-pdf-frame'), null, 'kind=pdf must NEVER mount unsandboxed .wb-pdf-frame for .html');
     const sbFrame = domHtml.stage.querySelector('.wb-sandbox-frame');
     assert.ok(sbFrame, 'kind=pdf with .html must fall back to sandboxed HTML iframe');
-    assert.ok(String(sbFrame.getAttribute('sandbox') || '').includes('allow-scripts'));
+    assert.equal(sbFrame.getAttribute('sandbox'), '', 'offline fallback HTML iframe must use strictly inert sandbox=""');
     assert.ok(fetchedHtml.some((u) => u.includes('/sandbox-init')));
 
     // 4B) kind=pdf pointing at .svg -> downgraded to sanitized SVG stage (zero .wb-pdf-frame)
@@ -1621,11 +1455,8 @@ test('security-sidecar 6: red-team hardening for NT device/mixed-slash UNC white
     });
 
     const applyRes = await updSvc.applyReleaseUpdate({ confirm: true });
-    assert.equal(applyRes.ok, true);
-    assert.equal(
-      capturedSpawnOpts?.cwd,
-      path.join(process.env.SystemRoot || 'C:\\Windows', 'System32'),
-      'Win32 installer spawn must use System32 as cwd to prevent DLL preloading from TEMP'
-    );
+    assert.equal(applyRes.ok, false);
+    assert.equal(applyRes.error, 'updates_disabled_offline');
+    assert.equal(capturedSpawnOpts, null, 'Offline updater must never spawn Win32 installer');
   }
 });

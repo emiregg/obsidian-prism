@@ -221,12 +221,7 @@ export async function handleAddonsAction(upd, action, rawInput = {}) {
     return { ...res, action, labEnabled: true };
   }
   if (action === 'addons-install') {
-    const res = await registry.install({
-      manifestUrl: rawInput?.manifestUrl,
-      expectedManifestSha256: rawInput?.expectedManifestSha256 ?? null,
-      id: rawInput?.id || rawInput?.addonId || null,
-    });
-    return { ...res, action, labEnabled: true };
+    return { ok: false, action, error: 'remote_addons_disabled_offline' };
   }
   if (action === 'addons-remove') {
     const res = registry.remove(rawInput?.id || rawInput?.addonId);

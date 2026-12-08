@@ -41,6 +41,34 @@ function mkTmp(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
+function enableRemoteOutboundForTest(t) {
+  const prev = process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+  process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = '1';
+  t.after(() => {
+    if (prev === undefined) delete process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+    else process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = prev;
+  });
+}
+
+test('default offline loopback-only mode blocks remote LLM profile probes while permitting loopback', async (t) => {
+  const prev = process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+  delete process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+  const dir = mkTmp('prism-llm-offline-default-');
+  t.after(() => {
+    if (prev === undefined) delete process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+    else process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = prev;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const svc = createLlmProfilesService({ configDir: dir, legacyConfigDir: dir });
+  const res = await svc.testProfile({
+    protocol: 'openai-compat',
+    baseUrl: 'https://api.openai.com/v1',
+    apiKey: 'sk-offline-test',
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.code, 'ssrf_blocked');
+});
+
 test('legacy RPC saves refresh Dock state and a Dock save reloads both legacy services across config directories', async (t) => {
   const baseDir = mkTmp('prism-llm-rpc-');
   const legacyConfigDir = path.join(baseDir, 'legacy');
@@ -518,7 +546,8 @@ test('usedBy 引用追踪、saveBindings 完整性校验与 deleteProfile 自动
   }
 });
 
-test('testProfile SSRF 拦截（放行 127.0.0.1 / 拦截 http://example.com 与 169.254.169.254）与错误/日志彻底脱敏', async () => {
+test('testProfile SSRF 拦截（放行 127.0.0.1 / 拦截 http://example.com 与 169.254.169.254）与错误/日志彻底脱敏', async (t) => {
+  enableRemoteOutboundForTest(t);
   const dir = mkTmp('prism-llm-ssrf-');
   const logs = [];
   try {
@@ -692,7 +721,8 @@ test('PROTECTED_USER_PATHS 与 sensitive-path-rules.json 覆盖新配置资产�
   assert.equal(new Set(rules.basenames).size, rules.basenames.length, 'basenames 不得含重复条目');
 });
 
-test('Profile probe uses the validated address and keeps Host/SNI', async () => {
+test('Profile probe uses the validated address and keeps Host/SNI', async (t) => {
+  enableRemoteOutboundForTest(t);
   const tmpDir = mkTmp('ag-prism-p14-pin-');
   try {
     const svc = createLlmProfilesService({ configDir: tmpDir });
@@ -1027,6 +1057,7 @@ function createSelfSignedTlsPair(dnsName = 'api.openai.com') {
 }
 
 test('Task B2: testProfile succeeds via proxy when local DNS fails while skipDnsLookup without proxy remains blocked', async (t) => {
+  enableRemoteOutboundForTest(t);
   const dir = mkTmp('prism-llm-proxy-nodns-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -1395,6 +1426,7 @@ test('P1-D & P1-F: split legacyConfigDir clears suggester/thought/profiles witho
 });
 
 test('Changing endpoint origin with empty or masked apiKey rejects old key reuse with ai_reenter_key_for_new_url', async (t) => {
+  enableRemoteOutboundForTest(t);
   const dir = mkTmp('prism-llm-origin-guard-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const fetchedUrls = [];
@@ -1510,6 +1542,7 @@ test('Clearing baseUrl or binding a new baseUrl onto an empty-URL legacy profile
 });
 
 test('Remote plain HTTP requires explicit allowInsecureHttp opt-in while SSRF, private IP and DNS rebinding remain strictly blocked', async (t) => {
+  enableRemoteOutboundForTest(t);
   const dir = mkTmp('prism-llm-insecure-http-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const fetched = [];
@@ -1602,6 +1635,7 @@ test('Remote plain HTTP requires explicit allowInsecureHttp opt-in while SSRF, p
 });
 
 test('Legacy persisted non-loopback http profiles default allowInsecureHttp to false unless explicitly opted in', async (t) => {
+  enableRemoteOutboundForTest(t);
   const dir = mkTmp('prism-llm-legacy-http-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -1808,6 +1842,7 @@ test('Legacy persisted non-loopback http profiles default allowInsecureHttp to f
 });
 
 test('Proxied remote http endpoint tolerates Clash fake-ip / ENOTFOUND while still blocking DNS rebinding and proxy loopback SSRF', async (t) => {
+  enableRemoteOutboundForTest(t);
   const dir = mkTmp('prism-llm-proxy-http-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -1976,6 +2011,7 @@ test('Proxied remote http endpoint tolerates Clash fake-ip / ENOTFOUND while sti
 });
 
 test('fetchModels preserves real HTTP error codes, invalid_response details without leaking secrets, and parseModels supports array and data[].model', async (t) => {
+  enableRemoteOutboundForTest(t);
   const dir = mkTmp('prism-llm-http-errors-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const secret = 'sk-leak-guard-secret-554433';
@@ -2083,6 +2119,7 @@ test('fetchModels preserves real HTTP error codes, invalid_response details with
 });
 
 test('Editing defaultModel skips probe on validateAndSaveProfile and clears stale modelOverride across bindings and legacy files', async (t) => {
+  enableRemoteOutboundForTest(t);
   const dir = mkTmp('prism-llm-model-smooth-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -2195,6 +2232,7 @@ test('mergeThought preserves global proxyMode instead of overwriting it when a p
 });
 
 test('Redteam R2 P1-1 & P1-4: 198.18.0.0/15 literal/direct SSRF blocked, allowUnresolvedForProxy only allows ENOTFOUND/EAI_AGAIN, HTTP proxy pins public IP, and legacy origin change clears apiKey', async (t) => {
+  enableRemoteOutboundForTest(t);
   const dir = mkTmp('prism-r2-p1-1-4-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -2353,6 +2391,7 @@ test('Redteam R2 P1-1 & P1-4: 198.18.0.0/15 literal/direct SSRF blocked, allowUn
 });
 
 test('testProfile classifies aborted/timed-out probe as code="timeout" rather than network_unreachable', async (t) => {
+  enableRemoteOutboundForTest(t);
   const dir = mkTmp('prism-llm-timeout-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const svc = createLlmProfilesService({
@@ -2373,6 +2412,7 @@ test('testProfile classifies aborted/timed-out probe as code="timeout" rather th
 });
 
 test('Google endpoint protocol inference: /v1beta/openai uses Bearer while /v1beta uses x-goog-api-key', async (t) => {
+  enableRemoteOutboundForTest(t);
   const dir = mkTmp('prism-llm-google-protocol-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const svc = createLlmProfilesService({ configDir: dir });
@@ -2426,7 +2466,8 @@ test('Google endpoint protocol inference: /v1beta/openai uses Bearer while /v1be
   assert.equal(geminiCall.headers.Authorization, undefined);
 });
 
-test('llm-profiles-ops has no translator-service coupling and requestModelsViaProxy fails closed on unsafe targets', async () => {
+test('llm-profiles-ops has no translator-service coupling and requestModelsViaProxy fails closed on unsafe targets', async (t) => {
+  enableRemoteOutboundForTest(t);
   const opsSource = fs.readFileSync(path.join(ROOT, 'src', 'daemon', 'llm-profiles-ops.mjs'), 'utf8');
   assert.equal(/translator-service/.test(opsSource), false, 'llm-profiles-ops.mjs must not reference translator-service');
 
@@ -2459,6 +2500,7 @@ test('inferProtocol via saveProfile handles trailing DNS root dot and rejects su
 });
 
 test('Issue #347: LlmProfilesService preserves custom routes without /v1 and probes bare-origin /models with 404 /v1/models fallback', async (t) => {
+  enableRemoteOutboundForTest(t);
   const dir = mkTmp('prism-llm-347-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const svc = createLlmProfilesService({

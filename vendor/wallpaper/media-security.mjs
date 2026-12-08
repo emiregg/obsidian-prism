@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isInsideObsidianVaultSync, isUserBlockedPathSync } from '../../src/security/path-guard.mjs';
 
 export const WALLPAPER_CONFIG_FILENAME = 'obsidian-prism-wallpaper.json';
 export const MAX_BLOB_FALLBACK_BYTES = 8 * 1024 * 1024; // 8 MiB
@@ -252,31 +253,15 @@ export function isSystemOrBlockedSubpath(candidatePath, opts = {}) {
 
 export function isSensitiveSystemOrCredentialPath(candidatePath, opts = {}) {
   const norm = normalizePosixLower(candidatePath).replace(/\/+/g, '/');
-  if (!norm) return true;
-  if (isSystemOrBlockedSubpath(candidatePath, opts)) return true;
-
-  const lastSlash = norm.lastIndexOf('/');
-  const dirPart = lastSlash >= 0 ? norm.slice(0, lastSlash) : '';
-  const dirSegments = dirPart.split('/').filter(Boolean);
-  for (const seg of dirSegments) {
-    if (BLOCKED_DIR_SEGMENTS.has(seg)) {
-      return true;
-    }
-  }
-  return false;
+  if (!norm || isSystemOrBlockedSubpath(candidatePath, opts) || isInsideObsidianVaultSync(candidatePath) || isUserBlockedPathSync(candidatePath, opts)) return true;
+  const i = norm.lastIndexOf('/');
+  return (i >= 0 ? norm.slice(0, i) : '').split('/').some((s) => s && BLOCKED_DIR_SEGMENTS.has(s));
 }
 
 export function isSensitiveDirectoryPath(dirPath, opts = {}) {
   const norm = stripTrailingSlashes(normalizePosixLower(dirPath).replace(/\/+/g, '/'));
-  if (!norm) return true;
-  if (isSystemOrBlockedSubpath(`${norm}/placeholder.txt`, opts)) return true;
-  const segs = norm.split('/').filter(Boolean);
-  for (const seg of segs) {
-    if (BLOCKED_DIR_SEGMENTS.has(seg) || REDLINE_DIR_SEGMENTS.has(seg)) {
-      return true;
-    }
-  }
-  return false;
+  if (!norm || isSystemOrBlockedSubpath(`${norm}/placeholder.txt`, opts) || isInsideObsidianVaultSync(dirPath) || isUserBlockedPathSync(dirPath, opts)) return true;
+  return norm.split('/').some((s) => s && (BLOCKED_DIR_SEGMENTS.has(s) || REDLINE_DIR_SEGMENTS.has(s)));
 }
 
 export function collectAllowedConfigRoots() {

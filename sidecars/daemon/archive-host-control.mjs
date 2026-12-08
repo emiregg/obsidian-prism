@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import _cdpTransport from '../../src/cdp/transport.cjs';
 import runInBgRecovery from '../../src/platform/run-in-bg-recovery.cjs';
 import _fa from '../../src/utils/fs-atomic.cjs';
 import _sl from '../../src/utils/service-locale.cjs';
@@ -23,6 +24,7 @@ const {
   assertSafeHelperPath,
 } = _fa;
 const { resolveServiceLocale } = _sl;
+const { isLoopbackWsUrl, assertLoopbackWsUrl } = _cdpTransport;
 const { getStorageMessage: sMsg } = _sm;
 
 const DEFAULT_SUBAGENT_MAX_AGE_HOURS = 2;
@@ -220,7 +222,7 @@ export function normalizeExpectedBrowserWsPath(rawPath) {
 }
 
 function isAntigravityCdpTarget(target) {
-  if (!target || !target.webSocketDebuggerUrl) return false;
+  if (!target || !isLoopbackWsUrl(target.webSocketDebuggerUrl)) return false;
   const url = String(target.url || '').trim();
   const title = String(target.title || '').trim();
   if (!url) return false;
@@ -276,8 +278,11 @@ export async function requestCdpBrowserClose(cdpPort, opts = {}) {
     const controller = new AbortController();
     const fetchTimer = setTimeout(() => controller.abort(), Math.min(1500, timeoutMs));
     try {
-      const res = await fetchImpl(`http://127.0.0.1:${port}${endpointPath}`, { signal: controller.signal });
-      if (!res || !res.ok) return null;
+      const res = await fetchImpl(`http://127.0.0.1:${port}${endpointPath}`, {
+        redirect: 'error',
+        signal: controller.signal,
+      });
+      if (!res || !res.ok || res.redirected || (typeof res.status === 'number' && res.status !== 200)) return null;
       return await res.json();
     } catch {
       return null;
@@ -296,7 +301,7 @@ export async function requestCdpBrowserClose(cdpPort, opts = {}) {
 
   let parsed;
   try {
-    parsed = new URL(wsUrl);
+    parsed = new URL(assertLoopbackWsUrl(wsUrl));
   } catch {
     return false;
   }

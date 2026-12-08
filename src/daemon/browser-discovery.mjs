@@ -216,7 +216,19 @@ export function handleBrowserTargetEvent(reg, params) {
     }
   }
 
-  if (!reg.isEligibleDaemonTarget({ ...info, id: tid, webSocketDebuggerUrl: 'ws://check' })) {
+  const browserPort = Number(reg.browserPort);
+  const candidateWsUrl =
+    Number.isInteger(browserPort) && browserPort >= 1 && browserPort <= 65535 && tid
+      ? `ws://127.0.0.1:${browserPort}/devtools/page/${encodeURIComponent(tid)}`
+      : '';
+  const cdp = reg._deps?.getCdp?.();
+  if (candidateWsUrl && typeof cdp?.isLoopbackWsUrl === 'function' && !cdp.isLoopbackWsUrl(candidateWsUrl)) {
+    return { handled: false, dirty: false };
+  }
+  const candidateTarget = candidateWsUrl
+    ? { ...info, id: tid, webSocketDebuggerUrl: candidateWsUrl }
+    : { ...info, id: tid };
+  if (!reg.isEligibleDaemonTarget(candidateTarget)) {
     return { handled: false, dirty: false };
   }
   reg._forceListPagesNextTick = true;
@@ -232,6 +244,7 @@ export async function ensureBrowserDiscovery(reg, port) {
   try {
     const browserWs = await cdp.getBrowserWsUrl(port);
     if (!browserWs || !reg._deps.isRunning()) return;
+    if (typeof cdp.isLoopbackWsUrl === 'function' && !cdp.isLoopbackWsUrl(browserWs)) return;
     const bSession = await cdp.CdpSession.connect(browserWs, 1800);
     if (!reg._deps.isRunning()) {
       bSession.close();

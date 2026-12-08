@@ -59,9 +59,6 @@ function isAllowedExternalUrl(raw) {
     const parsed = new URL(raw);
     if (parsed.username || parsed.password) return false;
     if (raw === 'http://www.w3.org/2000/svg' || raw === 'http://www.w3.org/1999/xlink') return true;
-    if (parsed.origin === 'https://rmvdesi.github.io') {
-      return parsed.pathname.startsWith('/obsidian-prism/') && !/%(?:2f|5c)/i.test(parsed.pathname);
-    }
     return parsed.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(parsed.hostname);
   } catch {
     return false;

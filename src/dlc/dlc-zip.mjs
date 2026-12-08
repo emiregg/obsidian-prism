@@ -2,8 +2,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { createProxyFetch } from '../../sidecars/daemon/proxy-fetch.mjs';
-import { verifyOutboundUrlSafety } from '../security/net-guard.mjs';
 import { DLC_PARADIGM_REGISTRY, MAX_DLC_FILE_COUNT, MAX_DLC_UNCOMPRESSED_BYTES, isDlcExtensionAllowed } from './dlc-paradigm.mjs';
 
 export { MAX_DLC_FILE_COUNT, MAX_DLC_UNCOMPRESSED_BYTES } from './dlc-paradigm.mjs';
@@ -18,17 +16,10 @@ export const BLOCKED_DLC_EXTENSIONS = Object.freeze([
 ]);
 export const ENGINE_DLC_ALLOWED_EXTENSIONS = DLC_PARADIGM_REGISTRY['engine-dlc'].allowedExtensions;
 
-export const TRUSTED_DLC_HOSTS = Object.freeze([
-  'rmvdesi.github.io', 'github.com', 'raw.githubusercontent.com',
-  'objects.githubusercontent.com', 'release-assets.githubusercontent.com', 'github-releases.githubusercontent.com',
-]);
+export const TRUSTED_DLC_HOSTS = Object.freeze([]);
 const TRUSTED_HOST_SET = new Set(TRUSTED_DLC_HOSTS);
-const REDIRECT_ONLY_CDN_HOSTS = new Set(TRUSTED_DLC_HOSTS.slice(3));
-const HOST_PREFIX_ALLOWLIST = Object.freeze({
-  'rmvdesi.github.io': ['/obsidian-prism/', '/prism-periodic-console/'],
-  'github.com': ['/rmvdesi/obsidian-prism/', '/rmvdesi/prism-periodic-console/'],
-  'raw.githubusercontent.com': ['/rmvdesi/obsidian-prism/', '/rmvdesi/prism-periodic-console/'],
-});
+const REDIRECT_ONLY_CDN_HOSTS = new Set();
+const HOST_PREFIX_ALLOWLIST = Object.freeze({});
 
 const EXPLICIT_PORT_RE = /^https:\/\/[^/?#]*:\d+(?:[/?#]|$)/i;
 const ENCODED_TRAVERSAL_RE = /(?:%2e|%5c|%00)/i;
@@ -217,54 +208,6 @@ export async function readResWithLimit(res, maxBytes, onProg = null) {
   throw new Error('unsupported_response_body');
 }
 
-export async function safeTrustedFetch(rawUrl, opts = {}, rc = 0) {
-  if (!isTrustedDlcUrl(rawUrl, { allowRedirectCdn: rc > 0 })) throw new Error(rc > 0 ? 'untrusted_redirect_url' : 'untrusted_dlc_url');
-  const hasCustomFetch = typeof opts.fetchFn === 'function';
-  const proxyFetch = hasCustomFetch
-    ? null
-    : (typeof opts.proxyFetch === 'function'
-      ? opts.proxyFetch
-      : createProxyFetch({
-          env: opts.env,
-          platform: opts.platform,
-          execFileFn: opts.execFileFn,
-          execFileAsyncFn: opts.execFileAsyncFn,
-          thoughtConfigFile: opts.thoughtConfigFile,
-          readFileFn: opts.readFileFn,
-          getConfig: opts.getConfig,
-          config: opts.proxyConfig,
-          dnsLookup: opts.dnsLookup,
-          directFetchFn: opts.directFetchFn || globalThis.fetch,
-          tlsOptions: opts.tlsOptions,
-        }));
-  const fetchFn = hasCustomFetch ? opts.fetchFn : proxyFetch;
-  if (typeof fetchFn !== 'function') throw new Error('fetch_unavailable');
-  const sig = opts.signal || (typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(Math.max(500, Number(opts.timeoutMs) || 15_000)) : undefined);
-  const proxyInfo = !hasCustomFetch && typeof proxyFetch.resolveProxyForUrl === 'function'
-    ? await proxyFetch.resolveProxyForUrl(rawUrl, sig)
-    : null;
-  const proxyMode = opts.proxyMode
-    || (!hasCustomFetch && typeof proxyFetch.resolveProxyMode === 'function' ? await proxyFetch.resolveProxyMode(rawUrl, sig) : undefined);
-  const sf = await verifyOutboundUrlSafety(rawUrl, {
-    dnsLookup: opts.dnsLookup,
-    skipDnsLookup: !!opts.skipDnsLookup,
-    allowUnresolvedForProxy: Boolean(opts.allowUnresolvedForProxy || proxyInfo),
-    ...(!proxyInfo && proxyMode ? { proxyMode } : {}),
-    networkInterfacesFn: opts.networkInterfacesFn,
-    platform: opts.platform,
-  });
-  if (!sf?.ok || sf.loopback) throw new Error('blocked_outbound_url');
-  const res = await fetchFn(rawUrl, { method: 'GET', headers: opts.headers || { 'User-Agent': UA }, ...(sig ? { signal: sig } : {}), redirect: 'manual' });
-  if ([301, 302, 303, 307, 308].includes(Number(res?.status || 0))) {
-    await cancelRes(res);
-    if (rc >= MAX_REDIRECTS) throw new Error('too_many_redirects');
-    const loc = getHeaderVal(res.headers, 'location').trim();
-    if (!loc || (/^https?:\/\//i.test(loc) && EXPLICIT_PORT_RE.test(loc))) throw new Error('untrusted_redirect_url');
-    let nextUrl;
-    try { nextUrl = new URL(loc, rawUrl).toString(); } catch { throw new Error('untrusted_redirect_url'); }
-    const nh = { ...(opts.headers || {}) };
-    for (const h of ['Authorization', 'authorization', 'Cookie', 'cookie']) delete nh[h];
-    return safeTrustedFetch(nextUrl, { ...opts, headers: nh, ...(hasCustomFetch ? {} : { proxyFetch }) }, rc + 1);
-  }
-  return res;
+export async function safeTrustedFetch(_rawUrl, _opts = {}, _rc = 0) {
+  throw new Error('remote_dlc_disabled_offline');
 }

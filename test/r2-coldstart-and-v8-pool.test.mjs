@@ -295,6 +295,7 @@ test('R2 Task 3: compile cache hook, sharded .bundle-cache/ + legacy cleanup, fa
       syncShortcuts: false,
     });
     assert.equal(installRes.ok, true);
+    fs.writeFileSync(path.join(pluginDir, 'config.json'), JSON.stringify({ omniModule: 'on' }, null, 2), 'utf8');
 
     const shardDir = path.join(pluginDir, '.bundle-cache');
     const legacyFile = path.join(pluginDir, '.bundle-cache.json');

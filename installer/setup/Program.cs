@@ -2432,11 +2432,16 @@ namespace AgyClaudeStyle.Installer
         private static async Task<List<CdpPageInfo>> ListSwarmTargetsAsync(int port)
         {
             List<CdpPageInfo> res = new List<CdpPageInfo>();
-            using (System.Net.Http.HttpClient http = new System.Net.Http.HttpClient())
+            using (System.Net.Http.HttpClientHandler handler = new System.Net.Http.HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
+            using (System.Net.Http.HttpClient http = new System.Net.Http.HttpClient(handler))
             {
                 http.Timeout = TimeSpan.FromMilliseconds(2000);
-                string url = string.Format("http://127.0.0.1:{0}/json/list", port);
-                string json = await http.GetStringAsync(url).ConfigureAwait(false);
+                string url = string.Format("http://127.0.0.1:{0}/json/list", port), json;
+                using (System.Net.Http.HttpResponseMessage resp = await http.GetAsync(url).ConfigureAwait(false))
+                {
+                    if (resp.StatusCode != System.Net.HttpStatusCode.OK) throw new InvalidOperationException("CDP /json/list HTTP " + (int)resp.StatusCode);
+                    json = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                }
                 List<object> targets = MiniJson.ParseArray(json);
                 if (targets == null) return res;
                 for (int i = 0; i < targets.Count; i++)
@@ -2447,10 +2452,8 @@ namespace AgyClaudeStyle.Installer
                     string wsUrl = t.ContainsKey("webSocketDebuggerUrl") ? (t["webSocketDebuggerUrl"] as string ?? "") : "";
                     string pageUrl = t.ContainsKey("url") ? (t["url"] as string ?? "") : "";
                     string title = t.ContainsKey("title") ? (t["title"] as string ?? "") : "";
-                    if ((string.Equals(type, "iframe", StringComparison.OrdinalIgnoreCase) ||
-                         string.Equals(type, "page", StringComparison.OrdinalIgnoreCase)) &&
-                        !string.IsNullOrEmpty(wsUrl) &&
-                        IsSwarmSidecarUrl(pageUrl))
+                    if ((string.Equals(type, "iframe", StringComparison.OrdinalIgnoreCase) || string.Equals(type, "page", StringComparison.OrdinalIgnoreCase)) &&
+                        CdpHelper.IsLoopbackDebuggerWsUrl(wsUrl) && IsSwarmSidecarUrl(pageUrl))
                     {
                         CdpPageInfo info = new CdpPageInfo();
                         info.Id = t.ContainsKey("id") ? (t["id"] as string ?? wsUrl) : wsUrl;
@@ -2470,29 +2473,11 @@ namespace AgyClaudeStyle.Installer
             result.Mode = "uninstall";
             string installDir = NormalizeDirPath(string.IsNullOrEmpty(opts.InstallDir) ? GetDefaultInstallDir() : opts.InstallDir);
             string pluginDir = ResolveNativePluginDir(opts, installDir);
-            if (IsDangerousRootPath(installDir))
-            {
-                throw new InvalidOperationException(InstallerI18n.TrFormat(
-                    "已拒绝在受保护的系统或用户根目录执行卸载: {0}",
-                    "Refused to uninstall from protected system or user root directory: {0}",
-                    installDir
-                ));
-            }
-            if (!string.IsNullOrEmpty(pluginDir) && IsDangerousRootPath(pluginDir))
-            {
-                throw new InvalidOperationException(InstallerI18n.TrFormat(
-                    "已拒绝在受保护的系统或用户根目录执行插件目录卸载: {0}",
-                    "Refused to uninstall plugin from protected system or user root directory: {0}",
-                    pluginDir
-                ));
-            }
+            if (IsDangerousRootPath(installDir)) throw new InvalidOperationException(InstallerI18n.TrFormat("已拒绝在受保护的系统或用户根目录执行卸载: {0}", "Refused to uninstall from protected system or user root directory: {0}", installDir));
+            if (!string.IsNullOrEmpty(pluginDir) && IsDangerousRootPath(pluginDir)) throw new InvalidOperationException(InstallerI18n.TrFormat("已拒绝在受保护的系统或用户根目录执行插件目录卸载: {0}", "Refused to uninstall plugin from protected system or user root directory: {0}", pluginDir));
             result.InstallDir = installDir;
             result.PluginDir = pluginDir;
-
-            Action<int, string> report = (pct, msg) =>
-            {
-                if (progress != null) progress(pct, msg);
-            };
+            Action<int, string> report = (pct, msg) => { if (progress != null) progress(pct, msg); };
 
             report(15, InstallerI18n.Tr("正在停止后台守护进程...", "Stopping background watcher processes..."));
             StopWatcherInDir(installDir, (m) => report(25, m));
@@ -2578,6 +2563,7 @@ namespace AgyClaudeStyle.Installer
                     List<CdpPageInfo> swarmTargets = ListSwarmTargetsAsync(port.Value).GetAwaiter().GetResult();
                     for (int i = 0; i < swarmTargets.Count; i++)
                     {
+                        if (!CdpHelper.IsLoopbackDebuggerWsUrl(swarmTargets[i].WebSocketDebuggerUrl)) continue;
                         try
                         {
                             using (CdpSession s = CdpSession.ConnectAsync(swarmTargets[i].WebSocketDebuggerUrl, 2000).GetAwaiter().GetResult())

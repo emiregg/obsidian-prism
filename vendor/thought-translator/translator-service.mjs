@@ -15,6 +15,7 @@ import {
   BLOCKED_AI_PORTS,
   parseIpv4Octets,
   isExplicitLoopbackHost,
+  isStrictLoopbackOnly,
   isBlockedSsrfHost,
   isClashFakeIp,
   isPrivateOrReservedIp,
@@ -853,9 +854,10 @@ export function maskProxyUrl(rawProxy) {
 }
 
 export function detectOsSystemProxy(opts = {}) {
+  const empty = { enabled: false, http: null, https: null, bypass: [] };
+  if (isStrictLoopbackOnly(opts)) return empty;
   const platform = opts.platform || process.platform;
   const execFn = typeof opts.execFileSyncFn === 'function' ? opts.execFileSyncFn : execFileSync;
-  const empty = { enabled: false, http: null, https: null, bypass: [] };
   try {
     if (platform === 'win32') {
       const regExe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'reg.exe');
@@ -877,6 +879,7 @@ export function detectOsSystemProxy(opts = {}) {
 }
 
 export function resolveSystemProxy(targetUrl, opts = {}) {
+  if (isStrictLoopbackOnly(opts)) return null;
   let parsed;
   try {
     parsed = targetUrl instanceof URL ? targetUrl : new URL(String(targetUrl || ''));
@@ -1341,6 +1344,7 @@ export class ThoughtTranslatorService {
   }
 
   _getCachedOsProxyConfig() {
+    if (isStrictLoopbackOnly()) return { enabled: false, http: null, https: null, bypass: [] };
     const now = Date.now();
     if (this._proxyCache.loaded && now - this._proxyCache.ts < SYSTEM_PROXY_CACHE_TTL_MS) {
       return this._proxyCache.value;
@@ -1354,6 +1358,7 @@ export class ThoughtTranslatorService {
   }
 
   async _getCachedOsProxyConfigAsync() {
+    if (isStrictLoopbackOnly()) return { enabled: false, http: null, https: null, bypass: [] };
     const now = Date.now();
     if (this._proxyCache.loaded && now - this._proxyCache.ts < SYSTEM_PROXY_CACHE_TTL_MS) {
       return this._proxyCache.value;
@@ -1373,7 +1378,7 @@ export class ThoughtTranslatorService {
           platform: this._proxyPlatform || process.platform,
           execFileFn: this._proxyExecFile || execFile,
           execFileAsyncFn: this._proxyExecFileAsync,
-        });
+        }) || { enabled: false, http: null, https: null, bypass: [] };
       }
       this._proxyCache = { ts: Date.now(), value: cfg, loaded: true };
       return cfg;
@@ -1444,6 +1449,7 @@ export class ThoughtTranslatorService {
   }
 
   _resolveProxyForUrl(targetUrl, overrideOpts = null) {
+    if (isStrictLoopbackOnly()) return null;
     try {
       const configured = this._resolveConfiguredCustomProxy(targetUrl, overrideOpts);
       if (configured.handled) return configured.proxy;
@@ -1481,6 +1487,7 @@ export class ThoughtTranslatorService {
   }
 
   async _resolveProxyForUrlAsync(targetUrl, overrideOpts = null) {
+    if (isStrictLoopbackOnly()) return null;
     try {
       const configured = this._resolveConfiguredCustomProxy(targetUrl, overrideOpts);
       if (configured.handled) return configured.proxy;
@@ -1643,7 +1650,8 @@ export class ThoughtTranslatorService {
   async _request(url, init = {}, proxyOverride = null, reqOpts = null) {
     const safeInit = { ...(init && typeof init === 'object' ? init : {}), redirect: 'error' };
     const allowHttp = reqOpts?.allowInsecureHttp !== undefined ? Boolean(reqOpts.allowInsecureHttp) : this._allowInsecureHttp;
-    const proxy = !this._hasCustomFetch ? await this._resolveProxyForUrlAsync(url, proxyOverride) : null;
+    const strictLoopback = isStrictLoopbackOnly();
+    const proxy = !strictLoopback && !this._hasCustomFetch ? await this._resolveProxyForUrlAsync(url, proxyOverride) : null;
     const effectiveProxyMode = this._resolveEffectiveProxyMode(proxyOverride);
     const isSocks5h = Boolean(proxy && proxy.protocol === 'socks5h:');
     const isSocks5Plain = Boolean(proxy && proxy.protocol === 'socks5:');
@@ -2117,24 +2125,27 @@ export class ThoughtTranslatorService {
     const gtxProbeUrl = 'https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=zh-CN&dt=t&q=ok';
     const probeTargetUrl = mode === 'ai' && baseUrl && !baseUrlError ? this._buildModelsRequest(baseUrl, apiKey, protocol).url : gtxProbeUrl;
 
+    const skipProxyProbe = mode === 'off' || isStrictLoopbackOnly();
     let osProxyDetected = '';
-    try {
-      if (this._customResolveSystemProxy) {
-        const customOs = await this._customResolveSystemProxy(probeTargetUrl);
-        if (customOs) osProxyDetected = maskParsedProxy(customOs);
-      } else {
-        const osCfg = await this._getCachedOsProxyConfigAsync();
-        if (osCfg && typeof osCfg === 'object') {
-          collectProxySecrets(osCfg.https); collectProxySecrets(osCfg.http); collectProxySecrets(osCfg.socks);
+    if (!skipProxyProbe) {
+      try {
+        if (this._customResolveSystemProxy) {
+          const customOs = await this._customResolveSystemProxy(probeTargetUrl);
+          if (customOs) osProxyDetected = maskParsedProxy(customOs);
+        } else {
+          const osCfg = await this._getCachedOsProxyConfigAsync();
+          if (osCfg && typeof osCfg === 'object') {
+            collectProxySecrets(osCfg.https); collectProxySecrets(osCfg.http); collectProxySecrets(osCfg.socks);
+          }
+          const pickedOs = osCfg && (osCfg.https || osCfg.http || osCfg.socks);
+          if (pickedOs) osProxyDetected = maskParsedProxy(pickedOs);
         }
-        const pickedOs = osCfg && (osCfg.https || osCfg.http || osCfg.socks);
-        if (pickedOs) osProxyDetected = maskParsedProxy(pickedOs);
-      }
-    } catch {}
+      } catch {}
+    }
 
     let effectiveProxy = '';
     let proxySource = effectiveProxyMode === 'direct' ? 'direct' : 'none';
-    if (proxyCheck.ok) {
+    if (!skipProxyProbe && proxyCheck.ok) {
       try {
         const resolved = await this._resolveProxyForUrlAsync(probeTargetUrl, effectiveProxyOverride);
         if (resolved) {

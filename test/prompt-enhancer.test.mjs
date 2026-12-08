@@ -743,7 +743,37 @@ test('inferProto handles trailing DNS root dot and blocks substring host spoofin
   assert.equal(inferProto('', 'https://evil.example/?x=generativelanguage.googleapis.com'), 'openai-compat');
 });
 
+test('PromptEnhancerService blocks non-loopback remote targets by default without OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND', async (t) => {
+  const prev = process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+  delete process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-pe-offline-default-'));
+  t.after(() => {
+    if (prev === undefined) delete process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+    else process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = prev;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+  const peSvc = new PromptEnhancerService({
+    configDir: tmpDir,
+    legacyConfigDir: tmpDir,
+    getEnabled: () => true,
+  });
+  t.after(() => peSvc.dispose?.());
+  const res = await peSvc.fetchModels({
+    protocol: 'openai-compat',
+    baseUrl: 'https://api.openai.com/v1',
+    apiKey: 'sk-offline-test',
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.code, 'ssrf_blocked');
+});
+
 test('PromptEnhancerService allows Fake-IP DNS under active proxy and thought save-config syncs network-proxy store', async (t) => {
+  const prevRemoteOutbound = process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+  process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = '1';
+  t.after(() => {
+    if (prevRemoteOutbound === undefined) delete process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+    else process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = prevRemoteOutbound;
+  });
   const { ThoughtTranslatorService } = await import('../vendor/thought-translator/translator-service.mjs');
   const { RpcDispatcher } = await import('../src/daemon/rpc-dispatcher.mjs');
   const { THOUGHT_BINDING } = await import('../src/daemon/constants.mjs');

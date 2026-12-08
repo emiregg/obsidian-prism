@@ -159,6 +159,8 @@ export async function executeSceneDlcInstall({
   const dlcSvc = getDlcService(ctx, baseDir), flightHost = isSceneEngine ? (services || dlcSvc) : null;
   if (flightHost && DOCK_SCENE_DLC_INFLIGHT.has(flightHost)) return await DOCK_SCENE_DLC_INFLIGHT.get(flightHost);
   const runInstall = async () => {
+    const useLocalBridge = isSceneEngine && payload.forceRemote !== true && (payload.localBridge === true || payload.mode === 'local-we-bridge');
+    if (!useLocalBridge) return { ok: false, offline: true, code: 'remote_dlc_disabled_offline', error: 'remote_dlc_disabled_offline' };
     const wasWallpaperStopped = Boolean(services?._wallpaperStopped);
     let pauseOwner = null;
     if (isSceneEngine) {
@@ -201,13 +203,10 @@ export async function executeSceneDlcInstall({
       if (errCode || recFailed) return { ok: false, attempted: true, studioRestarted, liveReconciled: false, code: safeRecoveryCode((recFailed && (recRes?.code || recRes?.reason)) || errCode) };
       return { ok: true, attempted: true, studioRestarted, liveReconciled, code: 'recovered' };
     };
-    const useLocalBridge = payload.forceRemote !== true && (payload.localBridge === true || payload.mode === 'local-we-bridge');
     let res;
     try {
-      if (useLocalBridge) {
-        if (payload.forceLocalReceipt === true || payload.repair === true) { safeDlcOpts.forceLocalReceipt = true; safeDlcOpts.overwrite = true; }
-        res = dlcSvc.installLocalEngineDlc(packId, safeDlcOpts);
-      } else res = await dlcSvc.installRemotePack(packId, safeDlcOpts);
+      if (payload.forceLocalReceipt === true || payload.repair === true) { safeDlcOpts.forceLocalReceipt = true; safeDlcOpts.overwrite = true; }
+      res = dlcSvc.installLocalEngineDlc(packId, safeDlcOpts);
     } catch (err) {
       const recovery = await recoverSceneEngine();
       if (recovery && err && typeof err === 'object') try { err.rollbackRecovery = recovery; } catch {}

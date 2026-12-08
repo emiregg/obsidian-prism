@@ -1172,29 +1172,23 @@
     async function openExternalTarget(targetUrlOrPath) {
       const raw = String(targetUrlOrPath || '').trim();
       if (!raw) return false;
-      const openExt = W?.electronNative?.openExternal;
-      if (isHttpUrl(raw) && typeof openExt === 'function') {
-        try { await openExt(raw); return true; } catch (_) {}
+      if (isHttpUrl(raw)) {
+        const openExt = W?.electronNative?.openExternal;
+        if (typeof openExt === 'function') {
+          try { await openExt(raw); return true; } catch (_) {}
+        }
+        if ((await callOmniRpc('openExternal', { target: raw }))?.ok) return true;
+        if (typeof W?.open === 'function') {
+          try { W.open(raw, '_blank', 'noopener,noreferrer'); return true; } catch (_) {}
+        }
+        return false;
       }
-      if ((await callOmniRpc('openExternal', { target: raw }))?.ok) return true;
-      if (typeof openExt === 'function') {
-        try { await openExt(isHttpUrl(raw) ? raw : toFileUri(raw) || raw); return true; } catch (_) {}
-      }
-      if (isHttpUrl(raw) && typeof W?.open === 'function') {
-        try { W.open(raw, '_blank', 'noopener,noreferrer'); return true; } catch (_) {}
-      }
-      return false;
+      return Boolean((await callOmniRpc('openExternal', { target: raw }))?.ok);
     }
 
-    async function revealFileInFolder(filePath, rawUri) {
+    async function revealFileInFolder(filePath) {
       const cleanPath = splitPathAndLineRange(filePath).pathPart;
       if (!cleanPath) return false;
-      if (typeof W?.electronNative?.revealInFilePicker === 'function') {
-        try {
-          await W.electronNative.revealInFilePicker(rawUri && /^file:\/\//i.test(rawUri) ? rawUri : toFileUri(cleanPath) || cleanPath);
-          return true;
-        } catch (_) {}
-      }
       return Boolean((await callOmniRpc('revealInFolder', { path: cleanPath }))?.ok);
     }
 

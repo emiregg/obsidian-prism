@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseSteamLibraryFoldersForApp } from '../../src/daemon/wallpaper-we-vdf.mjs';
+import { isBlockedPrivatePathSync } from '../../src/security/path-guard.mjs';
 import {
   ALLOWED_IMAGE_EXTENSIONS,
   ALLOWED_VIDEO_EXTENSIONS,
@@ -62,12 +63,22 @@ export function validateSteamRootPath(rawPath, opts = {}) {
   if (isUncOrDevicePath(expanded)) {
     return { ok: false, code: 'blocked-unc-or-device', error: 'UNC and NT device paths are not allowed' };
   }
-  if (isSensitiveDirectoryPath(trimmed, opts) || isSensitiveDirectoryPath(expanded, opts)) {
+  if (
+    isSensitiveDirectoryPath(trimmed, opts) ||
+    isSensitiveDirectoryPath(expanded, opts) ||
+    isBlockedPrivatePathSync(trimmed, opts).blocked ||
+    isBlockedPrivatePathSync(expanded, opts).blocked
+  ) {
     return { ok: false, code: 'blocked-sensitive-path', error: 'Access to sensitive or protected directories is forbidden' };
   }
 
   const resolved = path.resolve(expanded);
-  if (isUncOrDevicePath(resolved) || hasRedlineSegment(resolved) || isSensitiveDirectoryPath(resolved, opts)) {
+  if (
+    isUncOrDevicePath(resolved) ||
+    hasRedlineSegment(resolved) ||
+    isSensitiveDirectoryPath(resolved, opts) ||
+    isBlockedPrivatePathSync(resolved, opts).blocked
+  ) {
     return { ok: false, code: 'blocked-sensitive-path', error: 'Access to sensitive or protected directories is forbidden' };
   }
 
@@ -97,7 +108,7 @@ export function validateSteamRootPath(rawPath, opts = {}) {
   if (hasWindowsShortNameSegment(realPath)) {
     return { ok: false, code: 'blocked-sensitive-path', error: 'Unexpanded Windows 8.3 short path segment is not allowed' };
   }
-  if (hasRedlineSegment(realPath) || isSensitiveDirectoryPath(realPath, opts)) {
+  if (hasRedlineSegment(realPath) || isSensitiveDirectoryPath(realPath, opts) || isBlockedPrivatePathSync(realPath, opts).blocked) {
     return { ok: false, code: 'blocked-sensitive-path', error: 'Resolved Steam root escapes into a protected directory' };
   }
 
@@ -144,8 +155,10 @@ function resolveWorkshopChildFile(itemRealDir, relFile, allowedExtSet, validateO
   if (allowedExtSet && !allowedExtSet.has(ext)) return null;
   const candidate = path.resolve(itemRealDir, relFile);
   if (!isStrictlyWithinDir(candidate, itemRealDir) || hasSymlinkInChain(candidate, itemRealDir)) return null;
+  if (isBlockedPrivatePathSync(candidate, validateOpts).blocked) return null;
   const checked = validateWallpaperMediaPath(candidate, { ...validateOpts, expectedRootDir: itemRealDir });
-  return checked.ok ? checked : null;
+  if (!checked.ok || isBlockedPrivatePathSync(checked.realPath, validateOpts).blocked) return null;
+  return checked;
 }
 
 function resolveWorkshopPreviewFile(itemRealDir, projectObj, validateOpts = {}) {
@@ -190,8 +203,14 @@ export function inspectSingleSteamWorkshopItem(authorizedRealRoot, workshopId, v
     return null;
   }
   if (!isStrictlyWithinDir(itemRealDir, authorizedRealRoot)) return null;
+  if (isBlockedPrivatePathSync(itemDir, validateOpts).blocked || isBlockedPrivatePathSync(itemRealDir, validateOpts).blocked) {
+    return { filtered: true };
+  }
 
   const projectJsonPath = path.join(itemRealDir, 'project.json');
+  if (isBlockedPrivatePathSync(projectJsonPath, validateOpts).blocked) {
+    return { filtered: true };
+  }
   const project = parseWorkshopProjectJson(itemRealDir);
   if (!project) return { filtered: true };
 
@@ -327,7 +346,7 @@ export function scanSteamWorkshopDir(authorizedRoot, validateOpts = {}) {
   return { ok: true, root: realRoot, items, internalMap, stats };
 }
 
-function quickCountSteamWorkshopDir(realRoot) {
+function quickCountSteamWorkshopDir(realRoot, validateOpts = {}) {
   let totalDirs = 0;
   let videoCount = 0;
   let entries = [];
@@ -340,7 +359,7 @@ function quickCountSteamWorkshopDir(realRoot) {
     if (totalDirs >= MAX_STEAM_SCAN_DIRS) break;
     if (!ent || ent.isSymbolicLink() || !ent.isDirectory() || !WORKSHOP_ID_RE.test(ent.name)) continue;
     totalDirs += 1;
-    const quickRes = inspectSingleSteamWorkshopItem(realRoot, ent.name, {}, { quick: true });
+    const quickRes = inspectSingleSteamWorkshopItem(realRoot, ent.name, validateOpts, { quick: true });
     if (quickRes && !quickRes.filtered && quickRes.type === 'video') videoCount += 1;
   }
   return { totalDirs, videoCount };
@@ -422,7 +441,7 @@ export async function detectSteamLibraries(opts = {}) {
     const key = normalizeCmpPath(checked.realPath);
     if (seenWorkshop.has(key)) continue;
     seenWorkshop.add(key);
-    const counts = quickCountSteamWorkshopDir(checked.realPath);
+    const counts = quickCountSteamWorkshopDir(checked.realPath, validateOpts);
     candidates.push({
       path: checked.realPath,
       libraryRoot: baseRoot,
@@ -453,11 +472,36 @@ export function resolveAuthorizedSteamItem(steamCache, authorizedRoot, workshopI
   if (!isStrictlyWithinDir(itemRealDir, rootCheck.realPath)) {
     return { ok: false, status: 403, error: 'Workshop item escapes authorized root' };
   }
+  if (
+    isBlockedPrivatePathSync(expectedPrefix, validateOpts).blocked ||
+    isBlockedPrivatePathSync(itemRealDir, validateOpts).blocked ||
+    isBlockedPrivatePathSync(path.join(itemRealDir, 'project.json'), validateOpts).blocked
+  ) {
+    return { ok: false, status: 403, error: 'Workshop item is in a blocked location' };
+  }
 
   if (steamCache.root === rootCheck.realPath && steamCache.internalMap.has(idStr)) {
     const cached = steamCache.internalMap.get(idStr);
     if (cached && normalizeCmpPath(cached.itemRealDir) === normalizeCmpPath(itemRealDir)) {
-      return { ok: true, internal: cached, itemRealDir };
+      if (
+        isBlockedPrivatePathSync(cached.itemRealDir, validateOpts).blocked ||
+        (cached.projectJsonPath && isBlockedPrivatePathSync(cached.projectJsonPath, validateOpts).blocked)
+      ) {
+        return { ok: false, status: 403, error: 'Workshop item is in a blocked location' };
+      }
+      const safePreview =
+        cached.preview?.realPath && !isBlockedPrivatePathSync(cached.preview.realPath, validateOpts).blocked
+          ? cached.preview
+          : null;
+      const safeVideo =
+        cached.video?.realPath && !isBlockedPrivatePathSync(cached.video.realPath, validateOpts).blocked
+          ? cached.video
+          : null;
+      return {
+        ok: true,
+        internal: { ...cached, preview: safePreview, video: safeVideo },
+        itemRealDir,
+      };
     }
   }
   const inspected = inspectSingleSteamWorkshopItem(rootCheck.realPath, idStr, validateOpts, { quick: false });
@@ -465,4 +509,40 @@ export function resolveAuthorizedSteamItem(steamCache, authorizedRoot, workshopI
     return { ok: false, status: 404, error: 'Workshop item not available' };
   }
   return { ok: true, internal: inspected.internal, itemRealDir };
+}
+
+export function filterCachedSteamGallery(steamCache, authorizedRoot, validateOpts = {}) {
+  const emptyStats = { total: 0, video: 0, scene: 0, web: 0, filtered: 0 };
+  if (!authorizedRoot) return { matched: false, blockedRoot: false, items: [], stats: emptyStats };
+  if (isBlockedPrivatePathSync(authorizedRoot, validateOpts).blocked) {
+    return { matched: false, blockedRoot: true, items: [], stats: emptyStats };
+  }
+  if (!steamCache || steamCache.root !== authorizedRoot) {
+    return { matched: false, blockedRoot: false, items: [], stats: emptyStats };
+  }
+  if (isBlockedPrivatePathSync(steamCache.root, validateOpts).blocked) {
+    return { matched: false, blockedRoot: true, items: [], stats: emptyStats };
+  }
+  const items = [];
+  const stats = { total: 0, video: 0, scene: 0, web: 0, filtered: Number(steamCache.stats?.filtered || 0) };
+  for (const item of Array.isArray(steamCache.items) ? steamCache.items : []) {
+    const internal = steamCache.internalMap instanceof Map ? steamCache.internalMap.get(item.id) : null;
+    const itemDir = internal?.itemRealDir || path.join(steamCache.root, String(item.id));
+    const projectJsonPath = internal?.projectJsonPath || path.join(itemDir, 'project.json');
+    if (
+      isBlockedPrivatePathSync(itemDir, validateOpts).blocked ||
+      isBlockedPrivatePathSync(projectJsonPath, validateOpts).blocked ||
+      (internal?.preview?.realPath && isBlockedPrivatePathSync(internal.preview.realPath, validateOpts).blocked) ||
+      (internal?.video?.realPath && isBlockedPrivatePathSync(internal.video.realPath, validateOpts).blocked)
+    ) {
+      stats.filtered += 1;
+      continue;
+    }
+    items.push(item);
+    stats.total += 1;
+    if (item.type === 'video') stats.video += 1;
+    else if (item.type === 'scene') stats.scene += 1;
+    else if (item.type === 'web') stats.web += 1;
+  }
+  return { matched: true, blockedRoot: false, items, stats };
 }

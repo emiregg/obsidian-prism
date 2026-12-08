@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
   - name: GitHub Discussions — Q&A, Ideas & Showcases / 社区讨论、提案与样式展示
-    url: https://github.com/RMvdesi/obsidian-prism/discussions
+    url: https://github.com/emiregg/obsidian-prism/discussions
     about: Ask questions (Q&A), pitch early ideas, or share custom themes & wallpaper setups here. / 日常问答、早期点子预沟通与壁纸样式展示请移步 Discussions。
   - name: Roadmap & Channel Registry / 路线图、Non-Goals 与 Ch18+ 通道预约
-    url: https://github.com/RMvdesi/obsidian-prism/blob/main/docs/ROADMAP.md
+    url: https://github.com/emiregg/obsidian-prism/blob/main/docs/ROADMAP.md
     about: Currently in v1.0.8 Release Stabilization (new features target v1.0.9-beta.1). Check Non-Goals and reserve a Ch18+ slot before large PRs. / 当前处于 v1.0.8 稳定收口期，提交大功能或申请 Ch18+ 通道前请先查阅。

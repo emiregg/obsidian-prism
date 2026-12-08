@@ -4,25 +4,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { canonicalRealpathSync, isPathWithinRoot } from './fs-atomic.mjs';
+import { isUserBlockedPathSync } from '../security/path-guard.mjs';
 import {
-  INLINE_DIFF_MAX_DIFF_LINES,
-  INLINE_DIFF_MAX_SNAPSHOT_LINES,
-  INLINE_DIFF_MAX_LINE_CHARS,
-  INLINE_DIFF_MAX_READ_BYTES,
-  INLINE_DIFF_EXPAND_MAX_DIFF_LINES,
-  INLINE_DIFF_EXPAND_MAX_SNAPSHOT_LINES,
-  INLINE_DIFF_EXPAND_MAX_READ_BYTES,
-  INLINE_DIFF_GIT_MAX_BUFFER,
-  INLINE_DIFF_REV_PARSE_TIMEOUT_MS,
-  INLINE_DIFF_GIT_DIFF_TIMEOUT_MS,
-  INLINE_DIFF_MAX_GIT_POINTER_BYTES,
-  clampPositiveInt,
-  hasBlockedInlineDiffUnc,
-  hasDotDotPathSegment,
-  isSensitiveInlineDiffPath,
-  truncateInlineDiffLine,
-  resolveInlineDiffCandidatePath,
-  parseInlineUnifiedDiff,
+  INLINE_DIFF_MAX_DIFF_LINES, INLINE_DIFF_MAX_SNAPSHOT_LINES, INLINE_DIFF_MAX_LINE_CHARS,
+  INLINE_DIFF_MAX_READ_BYTES, INLINE_DIFF_EXPAND_MAX_DIFF_LINES, INLINE_DIFF_EXPAND_MAX_SNAPSHOT_LINES,
+  INLINE_DIFF_EXPAND_MAX_READ_BYTES, INLINE_DIFF_GIT_MAX_BUFFER, INLINE_DIFF_REV_PARSE_TIMEOUT_MS,
+  INLINE_DIFF_GIT_DIFF_TIMEOUT_MS, INLINE_DIFF_MAX_GIT_POINTER_BYTES,
+  clampPositiveInt, hasBlockedInlineDiffUnc, hasDotDotPathSegment,
+  isSensitiveInlineDiffPath, truncateInlineDiffLine, resolveInlineDiffCandidatePath, parseInlineUnifiedDiff,
 } from './inline-diff-filter.mjs';
 
 const INLINE_DIFF_CACHE_MAX = 128;
@@ -34,6 +23,8 @@ const INLINE_DIFF_GIT_STATUS_MAX_BUFFER = 256 * 1024;
 const INLINE_DIFF_MAX_GIT_CONFIG_BYTES = 64 * 1024;
 const INLINE_DIFF_UNSAFE_GIT_CONFIG_FILTER_RE = /^[ \t]*\[filter\s+/im;
 const INLINE_DIFF_UNSAFE_GIT_CONFIG_FSMONITOR_RE = /\bfsmonitor\s*=/i;
+const PROMISOR_HISTORY_ERR_RE = /missing object|promisor|bad object|protocol(?:\s+['"]?[a-z0-9+.-]+['"]?)?\s+is not allowed|lazy fetch/i;
+const isPromisorHistoryErr = (res) => Boolean(res && !res.ok && PROMISOR_HISTORY_ERR_RE.test(String(res.stderr || '')));
 
 const inlineDiffLruCache = new Map();
 const inlineDiffInFlight = new Map();
@@ -92,21 +83,15 @@ function execGitInlineDiff(
 ) {
   const safeCwd = resolveSafeGitCwd();
   if (!safeCwd) {
-    return Promise.resolve({ ok: false, code: 'INVALID_CWD', stdout: '' });
+    return Promise.resolve({ ok: false, code: 'INVALID_CWD', stdout: '', stderr: '' });
   }
   const fullArgs = [
-    '--no-optional-locks',
-    '--literal-pathspecs',
-    '-c',
-    'protocol.ext.allow=never',
-    '-c',
-    'submodule.recurse=false',
-    '-c',
-    'core.fsmonitor=false',
-    '-c',
-    'core.pager=cat',
-    '-c',
-    'diff.external=',
+    '--no-optional-locks', '--literal-pathspecs',
+    '-c', 'protocol.http.allow=never', '-c', 'protocol.https.allow=never',
+    '-c', 'protocol.ssh.allow=never', '-c', 'protocol.git.allow=never',
+    '-c', 'protocol.file.allow=never', '-c', 'protocol.ext.allow=never',
+    '-c', 'fetch.negotiationAlgorithm=noop', '-c', 'submodule.recurse=false',
+    '-c', 'core.fsmonitor=false', '-c', 'core.pager=cat', '-c', 'diff.external=',
     ...args,
   ];
   inlineDiffStats.gitExecCount += 1;
@@ -122,17 +107,19 @@ function execGitInlineDiff(
         maxBuffer,
         env: {
           ...process.env,
+          GIT_ALLOW_PROTOCOL: '', GIT_NO_LAZY_FETCH: '1',
           GIT_TERMINAL_PROMPT: '0',
           GIT_LITERAL_PATHSPECS: '1',
           GIT_OPTIONAL_LOCKS: '0',
           NoDefaultCurrentDirectoryInExePath: '1',
         },
       },
-      (err, stdout) => {
+      (err, stdout, stderr) => {
         resolve({
           ok: !err,
           code: err?.code || null,
           stdout: typeof stdout === 'string' ? stdout : '',
+          stderr: typeof stderr === 'string' ? stderr : String(err?.message || ''),
         });
       }
     );
@@ -579,8 +566,10 @@ export async function readSafeInlineDiff(rawUri, opts = {}) {
   const hintDel = Number.isFinite(Number(opts?.hints?.deletions)) ? Math.max(0, Math.trunc(Number(opts.hints.deletions))) : 0;
   const hintIsCreated = Boolean(opts?.hints?.isCreated);
 
-  const resolved = resolveInlineDiffCandidatePath(rawUri);
+  const pathOpts = typeof opts?.configPath === 'string' && opts.configPath.trim() ? { configPath: opts.configPath.trim() } : undefined;
+  const resolved = resolveInlineDiffCandidatePath(rawUri, pathOpts);
   if (!resolved.ok) return resolved;
+  if (pathOpts && isUserBlockedPathSync(resolved.candidatePath, pathOpts)) return { ok: false, error: 'blocked_sensitive' };
 
   let realPath;
   try {
@@ -593,7 +582,7 @@ export async function readSafeInlineDiff(rawUri, opts = {}) {
   }
 
   if (hasBlockedInlineDiffUnc(realPath)) return { ok: false, error: 'blocked_unc' };
-  if (isSensitiveInlineDiffPath(realPath)) return { ok: false, error: 'blocked_sensitive' };
+  if (isSensitiveInlineDiffPath(realPath, pathOpts) || (pathOpts && isUserBlockedPathSync(realPath, pathOpts))) return { ok: false, error: 'blocked_sensitive' };
   if (process.platform === 'win32' && (!/^[A-Za-z]:[\\/]/.test(realPath) || realPath.slice(2).includes(':'))) {
     return { ok: false, error: 'invalid_uri' };
   }
@@ -682,27 +671,34 @@ export async function readSafeInlineDiff(rawUri, opts = {}) {
             ['-C', realRepoRoot, 'diff', 'HEAD', '--no-color', '--no-ext-diff', '--no-textconv', '--unified=2', '--', gitRelPath],
             { timeoutMs: diffTimeoutMs, maxBuffer: gitMaxBuffer }
           );
+          let historyUnavailable = isPromisorHistoryErr(diffRes);
           let rawDiff = diffRes.ok || diffRes.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ? diffRes.stdout : '';
           let bufferTruncated = diffRes.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
 
-          if (!diffRes.ok && !rawDiff.trim()) {
+          if (!diffRes.ok && !rawDiff.trim() && !historyUnavailable) {
             diffRes = await execGitInlineDiff(
               ['-C', realRepoRoot, 'diff', '--cached', '--no-color', '--no-ext-diff', '--no-textconv', '--unified=2', '--', gitRelPath],
               { timeoutMs: diffTimeoutMs, maxBuffer: gitMaxBuffer }
             );
+            historyUnavailable = isPromisorHistoryErr(diffRes);
             rawDiff = diffRes.ok || diffRes.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ? diffRes.stdout : '';
             bufferTruncated = diffRes.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
           }
 
-          if (!rawDiff.trim() && wantCommitFallback) {
+          if (!rawDiff.trim() && wantCommitFallback && !historyUnavailable) {
             const logRes = await execGitInlineDiff(
               ['-C', realRepoRoot, 'log', '-n', '1', '-p', '--no-color', '--no-ext-diff', '--no-textconv', '--unified=2', '--', gitRelPath],
               { timeoutMs: diffTimeoutMs, maxBuffer: gitMaxBuffer }
             );
-            if (logRes.ok || logRes.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+            if (isPromisorHistoryErr(logRes)) historyUnavailable = true;
+            else if (logRes.ok || logRes.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
               rawDiff = logRes.stdout || '';
               bufferTruncated = logRes.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
             }
+          }
+
+          if (!rawDiff.trim() && historyUnavailable) {
+            return { ok: false, reason: 'local_history_unavailable', error: 'local_history_unavailable', fileName };
           }
 
           if (rawDiff.trim()) {

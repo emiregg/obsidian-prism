@@ -200,7 +200,7 @@ test('Channel 6 inline-diff standalone compilation, idempotent mount, missing-fi
   assert.equal(cdp.SYNC_VENDOR_FILES, undefined, 'Dead SYNC_VENDOR_FILES export must remain removed');
 
   // 1) Compiles cleanly & mounts idempotently in a sandbox
-  const expr = cdp.buildInlineDiffInjectExpression(cdp.DEFAULT_CONFIG);
+  const expr = cdp.buildInlineDiffInjectExpression({ ...cdp.DEFAULT_CONFIG, inlineDiff: 'on' });
   assert.ok(expr.length > 1000, 'Channel 6 expression must be non-empty when vendor/inline-diff/inline-diff-client.js exists');
   assert.doesNotThrow(() => new vm.Script(expr));
   assert.doesNotThrow(() => new vm.Script(cdp.INLINE_DIFF_REMOVE_EXPRESSION));
@@ -265,7 +265,7 @@ test('Channel 6 inline-diff standalone compilation, idempotent mount, missing-fi
     fs.cpSync(path.join(ROOT, 'src'), path.join(tmpDir, 'src'), { recursive: true });
     fs.copyFileSync(path.join(ROOT, 'config.example.json'), path.join(tmpDir, 'config.example.json'));
     const isolatedCdp = require(path.join(tmpDir, 'cdp.js'));
-    assert.equal(isolatedCdp.buildInlineDiffInjectExpression(isolatedCdp.DEFAULT_CONFIG), '');
+    assert.equal(isolatedCdp.buildInlineDiffInjectExpression({ ...isolatedCdp.DEFAULT_CONFIG, inlineDiff: 'on' }), '');
   } finally {
     delete require.cache[require.resolve(path.join(tmpDir, 'cdp.js'))];
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -294,7 +294,7 @@ test('Channel 6 participates in 6-Channel .bundle-cache.json with SHA-256 invali
     };
 
     const cdp1 = loadCdp();
-    const exprCold = cdp1.buildInlineDiffInjectExpression(cdp1.DEFAULT_CONFIG, { cachePath });
+    const exprCold = cdp1.buildInlineDiffInjectExpression({ ...cdp1.DEFAULT_CONFIG, inlineDiff: 'on' }, { cachePath });
     assert.ok(exprCold.length > 1000);
     assert.equal(fs.existsSync(cachePath), true);
 
@@ -306,7 +306,7 @@ test('Channel 6 participates in 6-Channel .bundle-cache.json with SHA-256 invali
 
     // Cold reload hits disk cache byte-identically
     const cdp2 = loadCdp();
-    const exprHit = cdp2.buildInlineDiffInjectExpression(cdp2.DEFAULT_CONFIG, { cachePath });
+    const exprHit = cdp2.buildInlineDiffInjectExpression({ ...cdp2.DEFAULT_CONFIG, inlineDiff: 'on' }, { cachePath });
     assert.equal(exprHit, exprCold);
     assert.equal(cdp2.getBundleCacheStats().channelHitsByName.inlineDiff, 1);
     assert.equal(cdp2.getBundleCacheStats().channelCompileRuns, 0);
@@ -323,7 +323,7 @@ test('Channel 6 participates in 6-Channel .bundle-cache.json with SHA-256 invali
     fs.writeFileSync(clientPath, mutated, 'utf8');
     fs.utimesSync(clientPath, st.atime, st.mtime);
 
-    const exprAfterEdit = cdp2.buildInlineDiffInjectExpression(cdp2.DEFAULT_CONFIG, { cachePath });
+    const exprAfterEdit = cdp2.buildInlineDiffInjectExpression({ ...cdp2.DEFAULT_CONFIG, inlineDiff: 'on' }, { cachePath });
     assert.notEqual(exprAfterEdit, exprCold, 'Channel 6 cache must invalidate on 1-byte same-length/same-mtime edit');
 
     // Tampered cache payload fails open and self-heals
@@ -332,7 +332,7 @@ test('Channel 6 participates in 6-Channel .bundle-cache.json with SHA-256 invali
     fs.writeFileSync(cachePath, JSON.stringify(obj), 'utf8');
 
     const cdp3 = loadCdp();
-    const exprHealed = cdp3.buildInlineDiffInjectExpression(cdp3.DEFAULT_CONFIG, { cachePath });
+    const exprHealed = cdp3.buildInlineDiffInjectExpression({ ...cdp3.DEFAULT_CONFIG, inlineDiff: 'on' }, { cachePath });
     assert.equal(exprHealed, exprAfterEdit);
     assert.equal(cdp3.getBundleCacheStats().channelCompileRuns, 1);
   } finally {
@@ -471,6 +471,6 @@ test('PR #198 regression: single overlay scrollbar, 3.5px horizontal thumb, 0 sm
   }
 
   // 6) Channel 6 compiled & source byte budgets
-  const ch6Bytes = Buffer.byteLength(cdp.buildInlineDiffInjectExpression(cdp.DEFAULT_CONFIG, { noDiskCache: true }), 'utf8');
+  const ch6Bytes = Buffer.byteLength(cdp.buildInlineDiffInjectExpression({ ...cdp.DEFAULT_CONFIG, inlineDiff: 'on' }, { noDiskCache: true }), 'utf8');
   assert.ok(ch6Bytes > 0 && ch6Bytes <= 57344, `Channel 6 compiled size ${ch6Bytes} B exceeds 57,344 B budget`);
 });

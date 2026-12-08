@@ -48,6 +48,7 @@ const ALL_ENABLED_CFG = Object.freeze({
   promptEnhancer: 'on',
   contextGuard: 'on',
   composerDrafts: 'on',
+  inlineDiff: 'on',
   hostPerf: 'on',
 });
 
@@ -360,6 +361,7 @@ test('2. Healthy window with all 6+ formerly mismatched channels reports 0 hashM
     permissionIconTone: 'duotone',
     projectPartitions: 'on',
     customCss: 'on',
+    inlineDiff: 'on',
     features: { wallpaper: false, mascot: true, ai: false },
   };
 

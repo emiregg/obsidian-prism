@@ -6,7 +6,7 @@ import path from 'node:path';
 
 import { inspectGitRepoState, executeGitPullHotReload } from '../src/daemon/repo-update-coordinator.mjs';
 
-test('inspectGitRepoState and executeGitPullHotReload inject active proxy env and honor proxyMode="direct"', async (t) => {
+test('inspectGitRepoState never fetches remotely and executeGitPullHotReload fails closed offline with zero git execs', async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prism-repo-proxy-'));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
   fs.mkdirSync(path.join(tmpDir, '.git'), { recursive: true });
@@ -29,7 +29,7 @@ test('inspectGitRepoState and executeGitPullHotReload inject active proxy env an
     },
   });
 
-  // 1) custom proxy -> sets HTTP_PROXY/HTTPS_PROXY/ALL_PROXY on env without leaking into CLI args
+  // 1) custom proxy -> executeGitPullHotReload is disabled offline and performs 0 git executions
   fs.writeFileSync(thoughtFile, JSON.stringify({ proxyMode: 'custom', customProxyUrl: 'http://127.0.0.1:7890' }), 'utf8');
   const gitStateCustom = {
     isGitRepo: true,
@@ -43,30 +43,29 @@ test('inspectGitRepoState and executeGitPullHotReload inject active proxy env an
     hasRemote: true,
     netGitCfg: ['-c', 'protocol.file.allow=never'],
   };
-  await executeGitPullHotReload(makeUpd({}), gitStateCustom, 'pull');
-  const pullCallCustom = execCalls.find((c) => c.args[0] === 'pull');
-  assert.ok(pullCallCustom);
-  assert.equal(pullCallCustom.envOverride?.HTTPS_PROXY, 'http://127.0.0.1:7890/');
-  assert.equal(pullCallCustom.envOverride?.HTTP_PROXY, 'http://127.0.0.1:7890/');
-  assert.equal(pullCallCustom.extraConfigs.some((f) => f.includes('7890')), false, 'proxy URL must not be exposed in CLI args');
+  const pullResCustom = await executeGitPullHotReload(makeUpd({}), gitStateCustom, 'pull');
+  assert.equal(pullResCustom.ok, false);
+  assert.equal(pullResCustom.updated, false);
+  assert.equal(pullResCustom.error, 'git_network_disabled_offline');
+  assert.equal(execCalls.length, 0, 'offline pull must never spawn git');
 
-  // 2) proxyMode === 'direct' -> strips inherited env proxies and sets -c http.proxy=
-  execCalls.length = 0;
+  // 2) proxyMode === 'direct' -> still fails closed offline with 0 git executions
   fs.writeFileSync(thoughtFile, JSON.stringify({ proxyMode: 'direct', customProxyUrl: 'http://127.0.0.1:7890' }), 'utf8');
   const updDirect = makeUpd({ HTTP_PROXY: 'http://127.0.0.1:8888', https_proxy: 'http://127.0.0.1:8888' });
-  await executeGitPullHotReload(updDirect, gitStateCustom, 'pull');
-  const pullCallDirect = execCalls.find((c) => c.args[0] === 'pull');
-  assert.ok(pullCallDirect);
-  assert.equal(pullCallDirect.envOverride?.HTTP_PROXY, undefined);
-  assert.equal(pullCallDirect.envOverride?.https_proxy, undefined);
-  assert.ok(pullCallDirect.extraConfigs.includes('http.proxy='));
+  const pullResDirect = await executeGitPullHotReload(updDirect, gitStateCustom, 'pull');
+  assert.equal(pullResDirect.ok, false);
+  assert.equal(pullResDirect.error, 'git_network_disabled_offline');
+  assert.equal(execCalls.length, 0);
 
-  // 3) inspectGitRepoState({ fetchRemote: true }) runs without error when mocked
+  // 3) inspectGitRepoState({ fetchRemote: true }) runs locally without invoking git fetch
   const st = await inspectGitRepoState({ ...updDirect, resolveGitRepoDir: () => null }, { fetchRemote: true });
   assert.equal(st.isGitRepo, false);
+  const stRepo = await inspectGitRepoState(updDirect, { fetchRemote: true });
+  assert.equal(stRepo.isGitRepo, true);
+  assert.equal(execCalls.some((c) => c.args[0] === 'fetch' || c.args[0] === 'pull'), false, 'inspectGitRepoState must never run git fetch/pull');
 });
 
-test('proxy SSOT file overrides legacy thought config and repoDir-scoped git proxy keys are neutralized', async (t) => {
+test('executeGitPullHotReload stays disabled offline even when proxy SSOT and repo-local git proxy config exist', async (t) => {
   const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prism-repo-proxy-ssot-'));
   t.after(() => fs.rmSync(baseDir, { recursive: true, force: true }));
   const rootDir = path.join(baseDir, 'root');
@@ -74,7 +73,6 @@ test('proxy SSOT file overrides legacy thought config and repoDir-scoped git pro
   const configDir = path.join(baseDir, 'config');
   for (const dir of [rootDir, repoDir, configDir]) fs.mkdirSync(dir, { recursive: true });
 
-  // Handcrafted git repo whose local config carries a scoped proxy entry; no git write commands needed.
   fs.mkdirSync(path.join(repoDir, '.git', 'objects'), { recursive: true });
   fs.mkdirSync(path.join(repoDir, '.git', 'refs', 'heads'), { recursive: true });
   fs.writeFileSync(path.join(repoDir, '.git', 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
@@ -87,8 +85,7 @@ test('proxy SSOT file overrides legacy thought config and repoDir-scoped git pro
   const proxyFile = path.join(configDir, 'obsidian-prism-proxy.json');
   const thoughtFile = path.join(configDir, 'obsidian-prism-thought.json');
   fs.writeFileSync(proxyFile, JSON.stringify({ version: 1, proxyMode: 'direct', customProxyUrl: '' }), 'utf8');
-  const legacyRaw = JSON.stringify({ proxyMode: 'custom', customProxyUrl: 'http://127.0.0.1:7890' });
-  fs.writeFileSync(thoughtFile, legacyRaw, 'utf8');
+  fs.writeFileSync(thoughtFile, JSON.stringify({ proxyMode: 'custom', customProxyUrl: 'http://127.0.0.1:7890' }), 'utf8');
 
   const execCalls = [];
   const upd = {
@@ -121,22 +118,8 @@ test('proxy SSOT file overrides legacy thought config and repoDir-scoped git pro
   };
 
   const result = await executeGitPullHotReload(upd, gitState, 'pull');
-  assert.equal(result.ok, true);
-
-  const pullCall = execCalls.find((call) => call.args[0] === 'pull');
-  assert.ok(pullCall, 'expected a pull exec invocation');
-  assert.equal(pullCall.cwd, repoDir);
-
-  // 1) obsidian-prism-proxy.json (direct) must override legacy thought.json (custom) and inherited env proxies.
-  assert.equal(pullCall.envOverride?.HTTPS_PROXY, undefined);
-  assert.equal(pullCall.envOverride?.http_proxy, undefined);
-  assert.ok(pullCall.extraConfigs.includes('http.proxy='));
-  assert.ok(pullCall.extraConfigs.includes('https.proxy='));
-  assert.equal(pullCall.extraConfigs.some((flag) => typeof flag === 'string' && flag.includes('7890')), false);
-
-  // 2) git config discovery must run against repoDir, so the repo-local scoped proxy key is neutralized too.
-  const scopedKey = 'http.https://github.com/.proxy=';
-  const keyIndex = pullCall.extraConfigs.indexOf(scopedKey);
-  assert.notEqual(keyIndex, -1, `expected neutralized repo-local proxy key in extraConfigs, got: ${JSON.stringify(pullCall.extraConfigs)}`);
-  assert.equal(pullCall.extraConfigs[keyIndex - 1], '-c');
+  assert.equal(result.ok, false);
+  assert.equal(result.updated, false);
+  assert.equal(result.error, 'git_network_disabled_offline');
+  assert.equal(execCalls.length, 0);
 });

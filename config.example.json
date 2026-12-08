@@ -49,7 +49,7 @@
   "ambientIntensity": "100",
   "darkAura": "subtle",
   "thoughtView": "immersive",
-  "omniModule": "on",
+  "omniModule": "off",
   "linkTarget": "builtin",
   "sidebarStudio": "off",
   "hostLocalization": "auto",
@@ -59,7 +59,7 @@
   "pollIntervalMs": 2500,
   "configVersion": 1,
   "themeId": "classic",
-  "showDownloadableContent": true,
+  "showDownloadableContent": false,
   "hiddenDockTabs": "",
   "prismDockPinned": false,
   "sidePanelVerticalTabs": "off",
@@ -77,7 +77,7 @@
   "storageGuard": "on",
   "hostPerf": "on",
   "composerDrafts": "off",
-  "inlineDiff": "on",
+  "inlineDiff": "off",
   "strictInputFocus": "on",
   "batterySaver": "off"
 }

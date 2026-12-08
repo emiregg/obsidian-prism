@@ -323,7 +323,7 @@ enum LaunchGuard {
         )
         #if canImport(AppKit)
         if shouldAttach {
-            let launchGuardQueue = DispatchQueue(label: "io.github.rmvdesi.obsidian-prism.launch-guard")
+            let launchGuardQueue = DispatchQueue(label: "io.github.emiregg.obsidian-prism.launch-guard")
             var launchGuardPolicy = BareLaunchRelaunchPolicy()
             let nsApp = NSApplication.shared
             nsApp.setActivationPolicy(.prohibited)
@@ -429,7 +429,7 @@ enum LaunchGuard {
                 }
             }
 
-            let watchLoopQueue = DispatchQueue(label: "io.github.rmvdesi.obsidian-prism.watchloop", qos: .utility)
+            let watchLoopQueue = DispatchQueue(label: "io.github.emiregg.obsidian-prism.watchloop", qos: .utility)
             watchLoopQueue.async {
                 runMainWatchLoop()
                 DispatchQueue.main.async {

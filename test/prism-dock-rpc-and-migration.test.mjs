@@ -129,7 +129,17 @@ test('build-agy-dock-zip.mjs hides managed update and uninstall markers via CSS 
   assert.ok(AGY_DOCK_MANAGED_HIDE_CSS.includes('display:none!important'));
 });
 
-test('Dock RPC snapshots, modules, profiles, DLC, host bridge and configuration', async () => {
+function enableRemoteOutboundForTest(t) {
+  const prev = process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+  process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = '1';
+  t.after(() => {
+    if (prev === undefined) delete process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+    else process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = prev;
+  });
+}
+
+test('Dock RPC snapshots, modules, profiles, DLC, host bridge and configuration', async (t) => {
+  enableRemoteOutboundForTest(t);
   const tmpDir = makeTempDir();
   try {
     let liveCfg = { ...cdp.DEFAULT_CONFIG, palette: 'obsidian', mascot: 'quad', thoughtTranslate: 'ai', hiddenDockTabs: '' };
@@ -358,14 +368,11 @@ test('Dock binding isolates frames, caps payloads, and resolves trusted requests
   }
 });
 
-test('DLC RPC uses official metadata', async () => {
+test('DLC RPC remote install fails closed offline and ignores attacker-supplied metadata', async () => {
   const tmpDir = makeTempDir('ag-prism-p01-rpc-');
   try {
-    const officialZip = themeZip({ id: 'official-pack', kind: 'theme', name: 'Official', version: '1.0.0', minPrismVersion: '1.0.9', license: 'GPL-3.0-only' }, ':root{--official:1}\n');
     const evilZip = themeZip({ id: 'official-pack', kind: 'theme', name: 'Evil', version: '9.9.9', minPrismVersion: '1.0.0', license: 'GPL-3.0-only' }, ':root{--evil:1}\n');
-    const officialSha = crypto.createHash('sha256').update(officialZip).digest('hex');
     const evilSha = crypto.createHash('sha256').update(evilZip).digest('hex');
-    const officialUrl = 'https://rmvdesi.github.io/obsidian-prism/dlc/official-pack-1.0.0.zip';
     const evilUrl = 'https://rmvdesi.github.io/obsidian-prism/dlc/attacker-spoof.zip';
     const fetchedUrls = [];
     const ctx = {
@@ -375,13 +382,6 @@ test('DLC RPC uses official metadata', async () => {
         dnsLookup: async () => [{ address: '185.199.108.153', family: 4 }],
         fetchFn: async (url) => {
           fetchedUrls.push(url);
-          if (url === DLC_MANIFEST_URL) {
-            const body = Buffer.from(JSON.stringify({ packs: [{ id: 'official-pack', url: officialUrl, sha256: officialSha }] }), 'utf8');
-            return { ok: true, status: 200, headers: new Headers({ 'content-length': String(body.byteLength) }), arrayBuffer: async () => body };
-          }
-          if (url === officialUrl) {
-            return { ok: true, status: 200, headers: new Headers({ 'content-length': String(officialZip.byteLength) }), arrayBuffer: async () => officialZip };
-          }
           return { ok: false, status: 404, headers: new Headers(), arrayBuffer: async () => Buffer.alloc(0) };
         },
       },
@@ -395,70 +395,63 @@ test('DLC RPC uses official metadata', async () => {
       },
       ctx
     );
-    assert.equal(res.ok, true, res.error);
-    assert.equal(fetchedUrls[0], DLC_MANIFEST_URL);
-    assert.equal(fetchedUrls.includes(evilUrl), false);
-    assert.equal(fetchedUrls.includes(officialUrl), true);
-    assert.equal(fs.readFileSync(path.join(tmpDir, 'dlc', 'official-pack', 'theme.css'), 'utf8'), ':root{--official:1}\n');
+    assert.equal(res.ok, false);
+    assert.equal(res.error, 'remote_dlc_disabled_offline');
+    assert.deepEqual(fetchedUrls, []);
+    assert.equal(fs.existsSync(path.join(tmpDir, 'dlc', 'official-pack')), false);
+
     const ghostRes = await executePrismDockAction(
       'dlc-install',
       { packId: 'attacker-only-pack', packMeta: { id: 'attacker-only-pack', url: evilUrl, sha256: evilSha } },
       ctx
     );
     assert.equal(ghostRes.ok, false);
-    assert.equal(ghostRes.error, 'pack_not_found');
-    assert.equal(fetchedUrls.includes(evilUrl), false);
+    assert.equal(ghostRes.error, 'remote_dlc_disabled_offline');
+    assert.deepEqual(fetchedUrls, []);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test('DLC CDN policy permits redirects from official sources', async () => {
-  const cdnUrls = [
+test('DLC CDN policy fails closed offline for all remote hosts and redirects', async () => {
+  const remoteUrls = [
     'https://objects.githubusercontent.com/github-production-release-asset-1/pack.zip',
     'https://release-assets.githubusercontent.com/github-production-release-asset-2/pack.zip',
     'https://github-releases.githubusercontent.com/12345/pack.zip',
+    'https://objects.githubusercontent.com/',
+    'https://rmvdesi.github.io/obsidian-prism/dlc/pack.zip',
+    'https://github.com/RMvdesi/obsidian-prism/releases/download/v1.1.0/pack.zip',
   ];
-  for (const url of cdnUrls) {
+  for (const url of remoteUrls) {
     assert.equal(isTrustedDlcUrl(url), false);
     assert.equal(isTrustedDlcUrl(url, { allowRedirectCdn: false }), false);
-    assert.equal(isTrustedDlcUrl(url, { allowRedirectCdn: true }), true);
+    assert.equal(isTrustedDlcUrl(url, { allowRedirectCdn: true }), false);
   }
-  assert.equal(isTrustedDlcUrl('https://objects.githubusercontent.com/', { allowRedirectCdn: true }), false);
-  assert.equal(isTrustedDlcUrl('https://rmvdesi.github.io/obsidian-prism/dlc/pack.zip'), true);
-  assert.equal(isTrustedDlcUrl('https://github.com/RMvdesi/obsidian-prism/releases/download/v1.1.0/pack.zip'), true);
 
   const tmpDir = makeTempDir('ag-prism-p01-cdn-');
   try {
     const zipBuf = themeZip({ id: 'redir-pack', kind: 'theme', name: 'Redir', version: '1.0.0', minPrismVersion: '1.0.9', license: 'GPL-3.0-only' }, ':root{}\n');
     const sha = crypto.createHash('sha256').update(zipBuf).digest('hex');
-    const dnsLookup = async () => [{ address: '185.199.108.153', family: 4 }];
     const initialUrl = 'https://github.com/RMvdesi/obsidian-prism/releases/download/v1.1.0/redir-pack.zip';
     const cdnUrl = 'https://objects.githubusercontent.com/github-production-release-asset-9/redir-pack.zip';
+    let fetchCalls = 0;
 
-    // 初始直连 CDN 主机必须被拒绝
     const directCdn = await installRemotePack('redir-pack', {
       baseDir: tmpDir,
       packMeta: { id: 'redir-pack', url: cdnUrl, sha256: sha },
-      dnsLookup,
-      fetchFn: async () => { throw new Error('must_not_fetch_direct_cdn'); },
+      fetchFn: async () => { fetchCalls += 1; throw new Error('must_not_fetch_offline'); },
     });
     assert.equal(directCdn.ok, false);
-    assert.equal(directCdn.error, 'untrusted_dlc_url');
+    assert.equal(directCdn.error, 'remote_dlc_disabled_offline');
 
-    // 从受信任官方源 302 跳转至 CDN 主机放行并成功安装
     const viaRedir = await installRemotePack('redir-pack', {
       baseDir: tmpDir,
       packMeta: { id: 'redir-pack', url: initialUrl, sha256: sha },
-      dnsLookup,
-      fetchFn: async (url) => {
-        if (url === initialUrl) return { ok: false, status: 302, headers: new Headers({ location: cdnUrl }) };
-        if (url === cdnUrl) return { ok: true, status: 200, headers: new Headers({ 'content-length': String(zipBuf.byteLength) }), arrayBuffer: async () => zipBuf };
-        return { ok: false, status: 404, headers: new Headers(), arrayBuffer: async () => Buffer.alloc(0) };
-      },
+      fetchFn: async () => { fetchCalls += 1; throw new Error('must_not_fetch_offline'); },
     });
-    assert.equal(viaRedir.ok, true, viaRedir.error);
-    assert.equal(viaRedir.id, 'redir-pack');
+    assert.equal(viaRedir.ok, false);
+    assert.equal(viaRedir.error, 'remote_dlc_disabled_offline');
+    assert.equal(fetchCalls, 0);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -683,6 +676,7 @@ test('Dock reports the files and bytes in module cache targets', async (t) => {
 });
 
 test('Dock pulls normalized models, rebinds by last use, and undoes AI fallback', async (t) => {
+  enableRemoteOutboundForTest(t);
   const baseDir = tempDir(t);
   const file = path.join(baseDir, 'config.json');
   fs.writeFileSync(file, JSON.stringify({ thoughtTranslate: 'ai' }));
@@ -791,9 +785,13 @@ test('3D DLC in 2D standard mode reports sleeping=false & reinstall clears stale
     },
   };
 
-  // Reinstall via dlc-install clears stale disabledDlcs and sleepingDlcs when parent module is active
-  const installRes = await executePrismDockAction('dlc-install', { id: 'periodic-keyboard-3d' }, ctx);
-  assert.equal(installRes.ok, true);
+  // Remote dlc-install fails closed offline, while offline dlc-import-zip clears stale disabledDlcs and sleepingDlcs
+  const remoteInstallRes = await executePrismDockAction('dlc-install', { id: 'periodic-keyboard-3d' }, ctx);
+  assert.equal(remoteInstallRes.ok, false);
+  assert.equal(remoteInstallRes.error, 'remote_dlc_disabled_offline');
+
+  const firstImportRes = await executePrismDockAction('dlc-import-zip', { zipPath: 'fake.zip' }, ctx);
+  assert.equal(firstImportRes.ok, true);
   const memAfterInstall = JSON.parse(fs.readFileSync(memPath, 'utf8'));
   assert.equal(Object.hasOwn(memAfterInstall.disabledDlcs || {}, 'periodic-keyboard-3d'), false);
   assert.equal(Object.hasOwn(memAfterInstall.sleepingDlcs || {}, 'periodic-keyboard-3d'), false);
@@ -1028,9 +1026,9 @@ test('Dock ai-clear-keys, archive-and-restart, open-archive-dir, granular DLC er
     ['dlc_files_locked', 'dlc_files_locked'],
   ];
   for (const [rawCode, expectedHumanCode] of dlcCases) {
-    const res = await executePrismDockAction('dlc-install', { id: 'periodic-keyboard-3d', locale: 'en' }, {
+    const res = await executePrismDockAction('dlc-import-zip', { zipPath: 'fake.zip', locale: 'en' }, {
       baseDir,
-      dlcManagerService: { installRemotePack: async () => ({ ok: false, code: rawCode, error: rawCode }) },
+      dlcManagerService: { importOfflineZip: () => ({ ok: false, code: rawCode, error: rawCode }) },
     });
     assert.equal(res.ok, false);
     assert.equal(res.code, rawCode, `Original structured code ${rawCode} must not be overwritten`);
@@ -1174,14 +1172,14 @@ test('dlc-install for wallpaper-scene-engine recovers wallpaper runtime on failu
       restoreWallpaperRuntime: async () => { events.push('restoreWallpaperRuntime'); },
       broadcastConfigRefresh: async () => { events.push('broadcastConfigRefresh'); },
       dlcManagerService: {
-        installRemotePack: async () => {
-          events.push('installRemotePack');
-          if (mode === 'throw-err') throw Object.assign(new Error('network down'), { code: 'dlc_network_timeout' });
+        installLocalEngineDlc: () => {
+          events.push('installLocalEngineDlc');
+          if (mode === 'throw-err') throw Object.assign(new Error('local install error'), { code: 'dlc_network_timeout' });
           return { ok: false, code: 'dlc_network_timeout', error: 'timeout' };
         },
       },
     };
-    const res = await executePrismDockAction('dlc-install', { packId: 'wallpaper-scene-engine', locale: 'en' }, ctx);
+    const res = await executePrismDockAction('dlc-install', { packId: 'wallpaper-scene-engine', localBridge: true, locale: 'en' }, ctx);
     assert.equal(res.ok, false, `${mode} should fail`);
     assert.equal(services._wallpaperStopped, false, `${mode} must restore _wallpaperStopped=false`);
     assert.ok(events.includes('startServer:stopped=false'), `${mode} must restart studio server after clearing _wallpaperStopped`);
@@ -1199,12 +1197,12 @@ test('dlc-install for wallpaper-scene-engine recovers wallpaper runtime on failu
     stopWallpaperStudioServer: async () => {},
     startWallpaperStudioServer: async () => { okEvents.push(`startServer:stopped=${okServices._wallpaperStopped}`); },
   };
-  const okRes = await executePrismDockAction('dlc-install', { packId: 'wallpaper-scene-engine' }, {
+  const okRes = await executePrismDockAction('dlc-install', { packId: 'wallpaper-scene-engine', localBridge: true }, {
     baseDir,
     configDir: baseDir,
     rpc: { channelOrchestrator: { services: okServices } },
     broadcastConfigRefresh: async () => { okEvents.push('broadcastConfigRefresh'); },
-    dlcManagerService: { installRemotePack: async () => ({ ok: true, id: 'wallpaper-scene-engine' }) },
+    dlcManagerService: { installLocalEngineDlc: () => ({ ok: true, id: 'wallpaper-scene-engine' }) },
   });
   assert.equal(okRes.ok, true);
   assert.equal(okServices._wallpaperStopped, false);
@@ -1455,7 +1453,7 @@ test('dlc-install for wallpaper-scene-engine respects concurrent wallpaper disab
         return { reconcileActiveLiveScene: async () => { calls.push('reconcileActiveLiveScene'); return { ok: true }; } };
       },
     };
-    const res = await executePrismDockAction('dlc-install', { packId: 'wallpaper-scene-engine', locale: 'en' }, {
+    const res = await executePrismDockAction('dlc-install', { packId: 'wallpaper-scene-engine', localBridge: true, locale: 'en' }, {
       baseDir,
       configDir: baseDir,
       // Stale readConfig returning wallpaper:true verifies isWallpaperDisabledNow also checks fresh config.json on disk
@@ -1464,13 +1462,13 @@ test('dlc-install for wallpaper-scene-engine respects concurrent wallpaper disab
       restoreWallpaperRuntime: async () => { calls.push('restoreWallpaperRuntime'); },
       broadcastConfigRefresh: async () => {},
       dlcManagerService: {
-        installRemotePack: async () => {
+        installLocalEngineDlc: () => {
           if (sc.disableMode === 'config') {
             fs.writeFileSync(cfgPath, JSON.stringify({ features: { wallpaper: false } }), 'utf8');
           } else {
             services._wallpaperDlcPauseOwner = null;
           }
-          if (sc.outcome === 'throw-err') throw Object.assign(new Error('network down'), { code: 'dlc_network_timeout' });
+          if (sc.outcome === 'throw-err') throw Object.assign(new Error('local install error'), { code: 'dlc_network_timeout' });
           if (sc.outcome === 'return-fail') return { ok: false, code: 'dlc_network_timeout', error: 'timeout' };
           return { ok: true, id: 'wallpaper-scene-engine' };
         },
@@ -1508,14 +1506,14 @@ test('dlc-install for wallpaper-scene-engine respects concurrent wallpaper disab
         },
       }),
     };
-    const res = await executePrismDockAction('dlc-install', { packId: 'wallpaper-scene-engine', locale: 'en' }, {
+    const res = await executePrismDockAction('dlc-install', { packId: 'wallpaper-scene-engine', localBridge: true, locale: 'en' }, {
       baseDir,
       configDir: baseDir,
       rpc: { channelOrchestrator: { services } },
       broadcastConfigRefresh: async () => {},
       dlcManagerService: {
-        installRemotePack: async () => {
-          if (mode === 'throw-err') throw Object.assign(new Error('network down'), { code: 'dlc_network_timeout' });
+        installLocalEngineDlc: () => {
+          if (mode === 'throw-err') throw Object.assign(new Error('local install error'), { code: 'dlc_network_timeout' });
           return { ok: false, code: 'dlc_network_timeout', error: 'timeout' };
         },
       },
@@ -1535,7 +1533,7 @@ test('dlc-install for wallpaper-scene-engine respects concurrent wallpaper disab
     const baseDir = tempDir(t);
     const cfgPath = path.join(baseDir, 'config.json');
     fs.writeFileSync(cfgPath, JSON.stringify({ features: { wallpaper: true } }), 'utf8');
-    let releaseInstall, markStarted;
+    let releaseStop, markStarted;
     const started = new Promise((r) => { markStarted = r; });
     let installCalls = 0, stopCalls = 0, startCalls = 0;
     const services = {
@@ -1544,7 +1542,10 @@ test('dlc-install for wallpaper-scene-engine respects concurrent wallpaper disab
         wgcRunner: { isRunning: () => true, stopLiveBridge: async () => {} },
         dispose: async () => {},
       },
-      stopWallpaperStudioServer: async () => { stopCalls += 1; },
+      stopWallpaperStudioServer: () => {
+        stopCalls += 1;
+        return new Promise((resolve) => { releaseStop = resolve; markStarted(); });
+      },
       startWallpaperStudioServer: async () => { startCalls += 1; },
     };
     const ctx = {
@@ -1553,16 +1554,16 @@ test('dlc-install for wallpaper-scene-engine respects concurrent wallpaper disab
       rpc: { channelOrchestrator: { services } },
       broadcastConfigRefresh: async () => {},
       dlcManagerService: {
-        installRemotePack: () => {
+        installLocalEngineDlc: () => {
           installCalls += 1;
-          return new Promise((resolve) => { releaseInstall = resolve; markStarted(); });
+          return { ok: true, id: 'wallpaper-scene-engine' };
         },
       },
     };
-    const p1 = executePrismDockAction('dlc-install', { packId: 'wallpaper-scene-engine' }, ctx);
+    const p1 = executePrismDockAction('dlc-install', { packId: 'wallpaper-scene-engine', localBridge: true }, ctx);
     await started;
-    const p2 = executePrismDockAction('dlc-install', { packId: 'wallpaper-scene-engine' }, ctx);
-    releaseInstall({ ok: true, id: 'wallpaper-scene-engine' });
+    const p2 = executePrismDockAction('dlc-install', { packId: 'wallpaper-scene-engine', localBridge: true }, ctx);
+    releaseStop();
     const [r1, r2] = await Promise.all([p1, p2]);
     assert.equal(r1.ok, true);
     assert.equal(r2.ok, true);
@@ -1581,9 +1582,9 @@ test('dlc-install for wallpaper-scene-engine respects concurrent wallpaper disab
       startWallpaperStudioServer: async () => { fs.writeFileSync(cfgPath, JSON.stringify({ features: { wallpaper: false } }), 'utf8'); },
       ensureWallpaperService: async () => ({ reconcileActiveLiveScene: async () => { reconcileCalled = true; return { ok: true }; } }),
     };
-    const midRes = await executePrismDockAction('dlc-install', { packId: 'wallpaper-scene-engine', locale: 'en' }, {
+    const midRes = await executePrismDockAction('dlc-install', { packId: 'wallpaper-scene-engine', localBridge: true, locale: 'en' }, {
       baseDir, configDir: baseDir, rpc: { channelOrchestrator: { services: services2 } }, broadcastConfigRefresh: async () => {},
-      dlcManagerService: { installRemotePack: async () => ({ ok: false, code: 'dlc_network_timeout' }) },
+      dlcManagerService: { installLocalEngineDlc: () => ({ ok: false, code: 'dlc_network_timeout' }) },
     });
     assert.equal(reconcileCalled, false, 'mid-recovery disable must abort reconcileActiveLiveScene');
     assert.equal(services2._wallpaperStopped, true);
@@ -1598,9 +1599,9 @@ test('dlc-install for wallpaper-scene-engine respects concurrent wallpaper disab
       startWallpaperStudioServer: async () => {},
       ensureWallpaperService: async () => ({ reconcileActiveLiveScene: async () => { throw new Error('EPERM C:\\Users\\secret\\wgc-bridge.exe'); } }),
     };
-    const leakRes = await executePrismDockAction('dlc-install', { packId: 'wallpaper-scene-engine', locale: 'en' }, {
+    const leakRes = await executePrismDockAction('dlc-install', { packId: 'wallpaper-scene-engine', localBridge: true, locale: 'en' }, {
       baseDir, configDir: baseDir, rpc: { channelOrchestrator: { services: services3 } }, broadcastConfigRefresh: async () => {},
-      dlcManagerService: { installRemotePack: async () => ({ ok: false, code: 'dlc_network_timeout' }) },
+      dlcManagerService: { installLocalEngineDlc: () => ({ ok: false, code: 'dlc_network_timeout' }) },
     });
     assert.equal(leakRes.rollbackRecovery?.ok, false);
     assert.equal(leakRes.rollbackRecovery?.code, 'wallpaper_restore_failed');
@@ -1769,6 +1770,7 @@ test('Wave A+B wiring: Dock custom-css-* actions, PROMPT_ENHANCER_BINDING routin
 });
 
 test('P0-B2 & P2-B11: llm-validate-and-save forwards clearStaleOverrides and withDockHumanError preserves granular LLM details & timeout code', async (t) => {
+  enableRemoteOutboundForTest(t);
   const dir = tempDir(t);
   let probeCalls = 0;
   let forceTimeout = false;
@@ -1907,6 +1909,7 @@ test('DLC 404/fetch failures map to dlc_download_failed with import-zip guide, W
 
   const dir = makeTempDir('ag-prism-dlc-404-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let remoteCalled = false;
   const rpcErrRes = await executePrismDockAction('dlc-install', {
     packId: 'wallpaper-scene-engine',
     forceRemote: true,
@@ -1917,13 +1920,14 @@ test('DLC 404/fetch failures map to dlc_download_failed with import-zip guide, W
     readConfig: () => ({ ...cdp.DEFAULT_CONFIG, language: 'en' }),
     dlcManagerService: {
       async installRemotePack() {
+        remoteCalled = true;
         return { ok: false, code: 'manifest_http_404', error: 'manifest_http_404' };
       },
     },
   });
   assert.equal(rpcErrRes.ok, false);
-  assert.equal(rpcErrRes.humanError.code, 'dlc_download_failed');
-  assert.equal(rpcErrRes.humanError.actionId, 'import-zip');
+  assert.equal(rpcErrRes.error, 'remote_dlc_disabled_offline');
+  assert.equal(remoteCalled, false);
 
   // Verify WALLPAPER_REMOVE_EXPRESSION cleans split-curtain, data-ag-dock-open, body conv-scrim, and adoptedStyleSheets
   const sbWp = createSettingsMiniDom();

@@ -1,6 +1,8 @@
 // Binding RPC table dispatcher & main-frame host context guard (Tier 2)
+import { createRequire } from 'node:module';
 import { OMNI_BINDING } from '../../vendor/omni-viewer/omni-server.mjs';
 import { sanitizeSecretText } from '../../sidecars/daemon/redact.mjs';
+const { isDaemonOnlyConfigKey } = createRequire(import.meta.url)('../config/schema.cjs');
 import {
   METRICS_BINDING, REPO_BINDING, THOUGHT_BINDING, USAGE_BINDING, INLINE_DIFF_BINDING,
   SIDEBAR_BINDING, WALLPAPER_BINDING, SUGGESTER_BINDING, PROMPT_ENHANCER_BINDING, COMPOSER_DRAFTS_BINDING, PARTITIONS_BINDING, PRISM_DOCK_BINDING,
@@ -80,6 +82,15 @@ export function isTrustedHostContext(
   return true;
 }
 
+function makeTrustedCtxCheck(entry, ctxId, opts = {}) {
+  const expectedContext = typeof ctxId === 'number' ? entry?.contextFrames?.get(ctxId) : undefined;
+  const expectedDocGen = typeof entry?.sidebarDocument === 'number' ? entry.sidebarDocument : null;
+  const { isStopped, ...rest } = opts;
+  return () => isTrustedHostContext(entry, ctxId, expectedDocGen, {
+    expectedContext, ...rest, stopped: typeof isStopped === 'function' ? Boolean(isStopped()) : Boolean(rest.stopped),
+  });
+}
+
 export function resolveTrustedBroadcastContextId(other) {
   if (!other || other.session?.closed || other.sidebarHostVerified !== true) return { ok: false, contextId: undefined };
   const contexts = other.contextFrames instanceof Map ? other.contextFrames : null;
@@ -132,6 +143,8 @@ async function handleSettingBinding(rpc, entry, payload, executionContextId) {
     if (parsed.action === 'request-periodic-picker') { await deliverPeriodicPickerFullToEntry(rpc.channelOrchestrator, entry, executionContextId); return; }
     const orch = rpc.channelOrchestrator;
     const isBatch = parsed.action === 'patch-batch' && parsed.entries && typeof parsed.entries === 'object';
+    const patch = isBatch ? parsed.entries : (parsed.key === '__batch' && parsed.value && typeof parsed.value === 'object' ? parsed.value : { [parsed.key]: parsed.value });
+    if (Object.keys(patch).some(isDaemonOnlyConfigKey)) return await reply({ ok: false, config: rpc.getCdp?.()?.readConfig?.() || null, error: 'policy_key_readonly' });
     let res;
     if (typeof orch.updateConfigBatchWithResult === 'function') {
       res = orch.updateConfigBatchWithResult(isBatch ? parsed.entries : { [parsed.key]: parsed.value });
@@ -153,6 +166,8 @@ async function handleSettingBinding(rpc, entry, payload, executionContextId) {
 }
 
 async function handleRepoBinding(rpc, entry, payload, executionContextId) {
+  const checkCtx = makeTrustedCtxCheck(entry, executionContextId);
+  if (!checkCtx()) return;
   if (typeof payload !== 'string' || payload.length > 4096) return;
   let parsed; try { parsed = JSON.parse(payload); } catch { return; }
   const reqId = parsed && Number.isSafeInteger(parsed.id) ? parsed.id : null;
@@ -164,7 +179,7 @@ async function handleRepoBinding(rpc, entry, payload, executionContextId) {
   for (const k of passthroughKeys) { if (inputPayload[k] === undefined && parsed?.[k] !== undefined) inputPayload[k] = parsed[k]; }
   if (inputPayload.version === undefined && typeof parsed?.input === 'string') inputPayload.version = parsed.input;
   const result = await rpc.invokeExecuteRepoAction({ ...inputPayload, action });
-  if (reqId !== null) {
+  if (reqId !== null && checkCtx()) {
     const safeId = Number(reqId) | 0, payloadExpr = formatJsonArgForEval(result);
     await sendFireAndForgetEval(entry.session, `(() => { const r = ${payloadExpr}; if (window.__agPrismRepoBridge && typeof window.__agPrismRepoBridge.resolve === 'function') window.__agPrismRepoBridge.resolve(${safeId}, r); else if (typeof window.__agPrismRepoResolve === 'function') window.__agPrismRepoResolve(${safeId}, r); })()`, executionContextId);
   }
@@ -332,15 +347,10 @@ async function handleUsageBinding(rpc, entry, payload, executionContextId) {
   }
 }
 
-async function handleInlineDiffBinding(_rpc, entry, payload, executionContextId) {
-  const initialCtx = typeof executionContextId === 'number' ? entry.contextFrames?.get(executionContextId) : undefined;
-  const expectedDocGen = typeof entry.sidebarDocument === 'number' ? entry.sidebarDocument : null;
-  const checkCtx = () =>
-    isTrustedHostContext(entry, executionContextId, expectedDocGen, {
-      expectedContext: initialCtx,
-      requireTrackedFrames: true,
-    });
-  if (!checkCtx()) return;
+async function handleInlineDiffBinding(rpc, entry, payload, executionContextId) {
+  const checkCtx = makeTrustedCtxCheck(entry, executionContextId, { requireTrackedFrames: true });
+  const isDiffOn = () => { const c = rpc?.getCdp?.()?.readConfig?.(); return c?.inlineDiff === 'on' || c?.inlineDiff === true; };
+  if (!checkCtx() || !isDiffOn()) return;
   if (typeof payload !== 'string' || payload.length > INLINE_DIFF_MAX_PAYLOAD_BYTES) return;
   if (Buffer.byteLength(payload, 'utf8') > INLINE_DIFF_MAX_PAYLOAD_BYTES) return;
   let parsed;
@@ -351,24 +361,20 @@ async function handleInlineDiffBinding(_rpc, entry, payload, executionContextId)
   if (typeof parsed.uri !== 'string' || parsed.uri.length > INLINE_DIFF_MAX_URI_LENGTH) return;
 
   const reqId = serializeJsonForEval(Math.trunc(Number(parsed.id)));
-  const hints =
-    parsed.hints && typeof parsed.hints === 'object' && !Array.isArray(parsed.hints)
-      ? {
-          additions: Number.isSafeInteger(parsed.hints.additions) && parsed.hints.additions >= 0 ? parsed.hints.additions : 0,
-          deletions: Number.isSafeInteger(parsed.hints.deletions) && parsed.hints.deletions >= 0 ? parsed.hints.deletions : 0,
-          ...(parsed.hints.isCreated === true ? { isCreated: true } : {}),
-        }
-      : undefined;
-  const rpcOpts = {};
-  if (hints) rpcOpts.hints = hints;
-  if (parsed.expand === true) rpcOpts.expand = true;
+  const h = parsed.hints;
+  const hints = h && typeof h === 'object' && !Array.isArray(h) ? {
+    additions: Number.isSafeInteger(h.additions) && h.additions >= 0 ? h.additions : 0,
+    deletions: Number.isSafeInteger(h.deletions) && h.deletions >= 0 ? h.deletions : 0,
+    ...(h.isCreated === true ? { isCreated: true } : {}),
+  } : undefined;
+  const rpcOpts = { ...(hints ? { hints } : {}), ...(parsed.expand === true ? { expand: true } : {}) };
   let resp;
   try {
     resp = await readSafeInlineDiff(parsed.uri, rpcOpts);
   } catch {
     resp = { ok: false, error: 'internal_error' };
   }
-  if (checkCtx()) {
+  if (checkCtx() && isDiffOn()) {
     const resolveExpr = `window.__agPrismInlineDiffResolve?.(${reqId}, ${formatJsonArgForEval(resp)})`;
     await sendFireAndForgetEval(entry.session, resolveExpr, executionContextId);
   }
@@ -376,32 +382,32 @@ async function handleInlineDiffBinding(_rpc, entry, payload, executionContextId)
 }
 
 async function handleOmniBinding(rpc, entry, payload, executionContextId) {
-  if (typeof payload !== 'string' || payload.length > 65536) return;
-  let parsed;
-  try { parsed = JSON.parse(payload); } catch { return; }
+  const checkCtx = makeTrustedCtxCheck(entry, executionContextId);
+  const isOmniOn = () => {
+    const c = rpc?.getCdp?.()?.readConfig?.();
+    return (!c || c.omniModule === 'on' || c.omniModule === true) && Boolean(rpc.channelOrchestrator.isChannelEnabled('omni', c || null));
+  };
+  if (!checkCtx() || typeof payload !== 'string' || payload.length > 65536) return;
+  let parsed; try { parsed = JSON.parse(payload); } catch { return; }
   const reqId = parsed && Number.isSafeInteger(parsed.id) ? parsed.id : null;
   if (reqId === null) return;
   const action = typeof parsed.action === 'string' ? parsed.action : '';
-  const mergedParams = {
-    ...parsed,
-    ...(parsed.params && typeof parsed.params === 'object' ? parsed.params : {}),
-    ...(parsed.input && typeof parsed.input === 'object' ? parsed.input : {}),
-    ...(parsed.payload && typeof parsed.payload === 'object' ? parsed.payload : {}),
-  };
+  const isObj = (v) => v && typeof v === 'object';
+  const mergedParams = { ...parsed, ...(isObj(parsed.params) ? parsed.params : {}), ...(isObj(parsed.input) ? parsed.input : {}), ...(isObj(parsed.payload) ? parsed.payload : {}) };
   let result;
-  if (!rpc.channelOrchestrator.isChannelEnabled('omni')) {
+  if (!checkCtx() || !isOmniOn()) {
     result = { ok: false, error: 'omni_disabled' };
   } else {
     try {
       const srv = await rpc.channelOrchestrator.ensureOmniServer();
-      result = await srv.handleRpcAction(action, mergedParams);
+      if (!checkCtx()) return;
+      result = !isOmniOn() ? { ok: false, error: 'omni_disabled' } : await srv.handleRpcAction(action, mergedParams);
     } catch (err) {
       result = { ok: false, error: sanitizeSecretText(err?.message || err) };
     }
   }
-  if (!entry.session.closed) {
-    const safeId = Number(reqId) | 0;
-    const jsonRes = formatJsonArgForEval(result);
+  if (checkCtx() && (isOmniOn() || result?.error === 'omni_disabled')) {
+    const safeId = Number(reqId) | 0, jsonRes = formatJsonArgForEval(result);
     const resolveExpr = `(() => { const r = ${jsonRes}; const b = window.__agPrismOmniBridge; if (b && typeof b.resolve === 'function') b.resolve(${safeId}, r); if (typeof window.__agPrismOmniResolve === 'function' && (!b || window.__agPrismOmniResolve !== b.resolve)) window.__agPrismOmniResolve(${safeId}, r); })()`;
     await sendFireAndForgetEval(entry.session, resolveExpr, executionContextId);
   }
@@ -457,10 +463,9 @@ async function sendStudioResolve(entry, ctxId, reqId, payload, ns, raw = false) 
 }
 
 function parseStudioBinding(rpc, entry, payload, ctxId, maxBytes, stopKey) {
-  const expectedContext = typeof ctxId === 'number' ? entry.contextFrames?.get(ctxId) : undefined;
-  const expectedDocGen = typeof entry.sidebarDocument === 'number' ? entry.sidebarDocument : null;
-  const services = rpc.channelOrchestrator.services;
-  const checkCtx = () => isTrustedHostContext(entry, ctxId, expectedDocGen, { stopped: Boolean(services[stopKey]), expectedContext });
+  const services = rpc.channelOrchestrator?.services;
+  const isStopped = () => Boolean(services?.[stopKey]);
+  const checkCtx = makeTrustedCtxCheck(entry, ctxId, { isStopped });
   if (!checkCtx() || typeof payload !== 'string' || payload.length > maxBytes || Buffer.byteLength(payload, 'utf8') > maxBytes) return null;
   let parsed;
   try { parsed = JSON.parse(payload); } catch { return null; }
@@ -469,97 +474,93 @@ function parseStudioBinding(rpc, entry, payload, ctxId, maxBytes, stopKey) {
   if (reqId === null) return null;
   const action = typeof parsed.action === 'string' ? parsed.action.trim() : '';
   const isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
-  return { checkCtx, parsed, reqId, action, actionPayload: isObj(parsed.payload) ? parsed.payload : (isObj(parsed.input) ? parsed.input : {}) };
+  return { isStopped, checkCtx, parsed, reqId, action, actionPayload: isObj(parsed.payload) ? parsed.payload : (isObj(parsed.input) ? parsed.input : {}) };
 }
 
 async function handleWallpaperBinding(rpc, entry, payload, executionContextId) {
   const req = parseStudioBinding(rpc, entry, payload, executionContextId, WALLPAPER_MAX_PAYLOAD_BYTES, '_wallpaperStopped');
   if (!req) return;
-  const { checkCtx, parsed, reqId, action, actionPayload } = req;
+  const { isStopped, checkCtx, parsed, reqId, action, actionPayload } = req;
+  const isAuthorized = () => !isStopped() && checkCtx();
   if (action !== 'set-theme' && !WALLPAPER_ALLOWED_ACTIONS.has(action)) {
     const errRes = { ok: false, error: `Unknown wallpaper action: ${action || 'empty'}` };
-    if (checkCtx()) await sendStudioResolve(entry, executionContextId, reqId, errRes, 'Wallpaper', true);
+    if (isAuthorized()) await sendStudioResolve(entry, executionContextId, reqId, errRes, 'Wallpaper', true);
     return errRes;
   }
   const rawEp = Number(parsed.clientEpoch ?? parsed.payload?.clientEpoch ?? parsed.input?.clientEpoch);
   const clientEp = Number.isSafeInteger(rawEp) && rawEp > 0 ? rawEp : 0;
   let prevAck = 0, acked = false;
-  if (clientEp > 0 && action === 'set-theme' && checkCtx()) {
+  if (clientEp > 0 && action === 'set-theme' && isAuthorized()) {
     prevAck = Number(entry.pendingAckEpoch || 0);
     entry.pendingAckEpoch = Math.max(prevAck, clientEp);
     acked = true;
   }
   const revertAck = () => { if (acked && entry.pendingAckEpoch === clientEp && prevAck < clientEp) entry.pendingAckEpoch = prevAck; };
+  if (!isAuthorized()) return;
   let result;
-  try { result = await rpc.executeWallpaperRpc(action, actionPayload, { entry, executionContextId, broadcastAll: true }); }
+  try { result = await rpc.executeWallpaperRpc(action, actionPayload, { entry, executionContextId, broadcastAll: true, isAuthorized }); }
   catch (err) { revertAck(); throw err; }
   if (result?.ok === false) revertAck();
-  if (checkCtx()) await sendStudioResolve(entry, executionContextId, reqId, result, 'Wallpaper');
+  if (isAuthorized()) await sendStudioResolve(entry, executionContextId, reqId, result, 'Wallpaper');
   return result;
 }
 
 async function handleSuggesterBinding(rpc, entry, payload, executionContextId) {
   const req = parseStudioBinding(rpc, entry, payload, executionContextId, SUGGESTER_MAX_PAYLOAD_BYTES, '_suggesterStopped');
   if (!req) return;
-  const { checkCtx, reqId, action, actionPayload } = req;
+  const { isStopped, checkCtx, reqId, action, actionPayload } = req;
+  const isAuth = () => !isStopped() && checkCtx();
   if (!SUGGESTER_ALLOWED_ACTIONS.has(action)) {
     const errRes = { ok: false, error: `Unknown suggester action: ${action || 'empty'}` };
-    if (checkCtx()) await sendStudioResolve(entry, executionContextId, reqId, errRes, 'Suggester', true);
+    if (isAuth()) await sendStudioResolve(entry, executionContextId, reqId, errRes, 'Suggester', true);
     return errRes;
   }
-
-  let result;
-  let svc = null;
+  if (!isAuth()) return;
+  let result, svc = null;
   try {
     svc = await rpc.channelOrchestrator.ensureSuggesterService();
+    if (!isAuth()) return;
     result = !svc || typeof svc.handleAction !== 'function'
       ? { ok: false, error: 'suggester_service_unavailable' }
       : await svc.handleAction(action, actionPayload);
   } catch (err) {
     result = { ok: false, error: sanitizeSecretText(err?.message || err) };
   }
+  if (!isAuth()) return;
   const saved = action === 'save-config' && result?.ok;
   if (saved) refreshLlmCacheFromLegacy(rpc, rpc.getCdp?.()?.readConfig?.()?.features?.ai === false ? 'off' : undefined);
-
-  if (checkCtx()) await sendStudioResolve(entry, executionContextId, reqId, result, 'Suggester');
-
-  const shouldBroadcastSync =
-    saved ||
-    (action === 'test-connection' && Boolean(Array.isArray(actionPayload?.profiles) || (result && result.ok)));
-  if (shouldBroadcastSync) {
-    let syncConfig = result?.config && typeof result.config === 'object' ? result.config : null;
-    let syncBackend = result?.backend !== undefined ? result.backend : null;
-    if (!syncConfig && svc) {
+  if (!isAuth()) return;
+  await sendStudioResolve(entry, executionContextId, reqId, result, 'Suggester');
+  const shouldSync = saved || (action === 'test-connection' && Boolean(Array.isArray(actionPayload?.profiles) || result?.ok));
+  if (shouldSync && isAuth()) {
+    let syncCfg = result?.config && typeof result.config === 'object' ? result.config : null;
+    let syncBe = result?.backend !== undefined ? result.backend : null;
+    if (!syncCfg && svc) {
       try {
         if (typeof svc.getPublicState === 'function') {
           const pub = await svc.getPublicState();
           if (pub && typeof pub === 'object') {
-            syncConfig = pub.config && typeof pub.config === 'object' ? pub.config : null;
-            syncBackend = pub.backend !== undefined ? pub.backend : null;
+            syncCfg = pub.config && typeof pub.config === 'object' ? pub.config : null;
+            syncBe = pub.backend !== undefined ? pub.backend : null;
           }
-        } else if (typeof svc.getConfigSync === 'function') {
-          syncConfig = svc.getConfigSync();
-        }
+        } else if (typeof svc.getConfigSync === 'function') syncCfg = svc.getConfigSync();
       } catch {}
     }
-    const applyStmt = syncConfig
-      ? `try { window.__agPrismSuggester?.applyConfig?.(${serializeJsonForEval(syncConfig)}, ${serializeJsonForEval(syncBackend)}); } catch {}`
-      : '';
-    const thoughtReloadStmt =
-      "try { const sec = document.getElementById?.('ag-cs-settings-sec') || document.getElementById?.('ag-prism-settings-sec'); sec?.__prismThoughtUiHandle?.reloadConfig?.(); } catch {}";
-    const selfSyncExpr = `(() => { ${thoughtReloadStmt} ${applyStmt} ${saved ? REFRESH_DOCK_AI : ''} })()`;
-    const peerSyncExpr = `(() => { ${applyStmt} try { window.__agPrismSuggesterSettingsUi?.reloadProfiles?.(); } catch {} ${thoughtReloadStmt} ${saved ? REFRESH_DOCK_AI : ''} })()`;
-    const broadcastTasks = [];
-    if (checkCtx()) {
-      broadcastTasks.push(sendFireAndForgetEval(entry.session, selfSyncExpr, executionContextId, 2000));
+    if (!isAuth()) return result;
+    const applyStmt = syncCfg ? `try { window.__agPrismSuggester?.applyConfig?.(${serializeJsonForEval(syncCfg)}, ${serializeJsonForEval(syncBe)}); } catch {}` : '';
+    const thReload = "try { const sec = document.getElementById?.('ag-cs-settings-sec') || document.getElementById?.('ag-prism-settings-sec'); sec?.__prismThoughtUiHandle?.reloadConfig?.(); } catch {}";
+    const selfExpr = `(() => { ${thReload} ${applyStmt} ${saved ? REFRESH_DOCK_AI : ''} })()`;
+    const peerExpr = `(() => { ${applyStmt} try { window.__agPrismSuggesterSettingsUi?.reloadProfiles?.(); } catch {} ${thReload} ${saved ? REFRESH_DOCK_AI : ''} })()`;
+    const tasks = [];
+    if (isAuth()) {
+      tasks.push(sendFireAndForgetEval(entry.session, selfExpr, executionContextId, 2000));
+      for (const other of rpc.sessionRegistry.sessions.values()) {
+        if (!other || other === entry || other.suggesterSkipped) continue;
+        const t = resolveTrustedBroadcastContextId(other);
+        if (t.ok) tasks.push(sendFireAndForgetEval(other.session, peerExpr, t.contextId, 2000));
+      }
     }
-    for (const other of rpc.sessionRegistry.sessions.values()) {
-      if (!other || other === entry || other.suggesterSkipped) continue;
-      const target = resolveTrustedBroadcastContextId(other);
-      if (!target.ok) continue;
-      broadcastTasks.push(sendFireAndForgetEval(other.session, peerSyncExpr, target.contextId, 2000));
-    }
-    if (broadcastTasks.length > 0) await Promise.allSettled(broadcastTasks);
+    if (tasks.length > 0) await Promise.allSettled(tasks);
   }
   return result;
 }

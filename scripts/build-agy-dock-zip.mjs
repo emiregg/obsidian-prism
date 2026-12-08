@@ -35,7 +35,7 @@ const __dirname = path.dirname(__filename);
 export const AGY_DOCK_PLUGIN_ID = 'rmvdesi.obsidian-prism';
 export const AGY_DOCK_PLUGIN_NAME = 'Obsidian Prism';
 export const AGY_DOCK_AUTHOR = 'RMvdesi';
-export const AGY_DOCK_HOMEPAGE = 'https://github.com/RMvdesi/obsidian-prism';
+export const AGY_DOCK_HOMEPAGE = 'https://github.com/emiregg/obsidian-prism';
 export const AGY_DOCK_DESCRIPTION =
   'Optical UI & Motion Suite for Antigravity — themes, 512K context vial, effort slider, thought translator & workbench tools.';
 
@@ -388,7 +388,7 @@ export function createManagedUpdateServiceSource(version = '1.0.8') {
   return [
     '// Obsidian Prism — Managed No-Op UpdateService for AGY Dock',
     '// Updates and lifecycle are managed exclusively by AGY Dock.',
-    "export const RELEASES_PAGE_URL = 'https://github.com/RMvdesi/obsidian-prism/releases';",
+    "export const RELEASES_PAGE_URL = '';",
     '',
     'export class UpdateService {',
     `  constructor({ currentVersion = ${JSON.stringify(cleanVer)}, channel = 'stable' } = {}) {`,

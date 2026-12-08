@@ -47,7 +47,7 @@ function generateInfoPlist(version = cdp.PLUGIN_VERSION) {
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
-  <string>io.github.rmvdesi.obsidian-prism</string>
+  <string>io.github.emiregg.obsidian-prism</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>

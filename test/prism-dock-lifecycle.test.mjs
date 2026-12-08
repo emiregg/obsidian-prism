@@ -32,7 +32,7 @@ function makeTmpDir(prefix = 'ag-prism-dock-') {
 
 test('New 4 config keys validate and normalize strictly in schema.cjs', () => {
   assert.equal(cdp.DEFAULT_CONFIG.themeId, 'classic');
-  assert.equal(cdp.DEFAULT_CONFIG.showDownloadableContent, true);
+  assert.equal(cdp.DEFAULT_CONFIG.showDownloadableContent, false);
   assert.equal(cdp.DEFAULT_CONFIG.hiddenDockTabs, '');
   assert.equal(cdp.DEFAULT_CONFIG.prismDockPinned, false);
 

@@ -10,7 +10,8 @@ import tls from 'node:tls';
 import zlib from 'node:zlib';
 import {
   BLOCKED_AI_PORTS, parseIpv4Octets, parseIpv6Hextets,
-  isExplicitLoopbackHost, isBlockedSsrfHost, isClashFakeIp, isPrivateOrReservedIp,
+  isLoopbackIp, isExplicitLoopbackHost, isStrictLoopbackOnly, resolveVerifiedLoopbackAddresses,
+  isBlockedSsrfHost, isClashFakeIp, isPrivateOrReservedIp,
 } from '../../src/security/net-guard.mjs';
 
 export const DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
@@ -207,7 +208,25 @@ export function extractConfiguredProxy(cfg) {
   return { disabled: false, proxy: raw ? parseProxyUrl(raw) || null : null };
 }
 
-export async function resolveSocks5ConnectHost(proxyInfo, targetHost, signal, dnsLookup) {
+function createStrictLoopbackLookup(customDnsLookup = null) {
+  return (hostname, lookupOpts, cb) => {
+    const optsObj = typeof lookupOpts === 'function' ? {} : (lookupOpts || {});
+    const done = typeof lookupOpts === 'function' ? lookupOpts : cb;
+    resolveVerifiedLoopbackAddresses(hostname, { dnsLookup: customDnsLookup }).then((ips) => {
+      const list = ips.map((address) => ({ address, family: address.includes(':') ? 6 : 4 }));
+      if (optsObj.all) return done(null, list);
+      const pick = (optsObj.family ? list.find((r) => r.family === optsObj.family) : null) || list[0];
+      return done(null, pick.address, pick.family);
+    }, (err) => done(err));
+  };
+}
+
+export async function resolveSocks5ConnectHost(proxyInfo, targetHost, signal, dnsLookup, strictLoopback = false) {
+  if (strictLoopback) {
+    if (signal?.aborted) throw new Error('Request aborted');
+    const ips = await resolveVerifiedLoopbackAddresses(targetHost, { dnsLookup });
+    return ips[0];
+  }
   if (proxyInfo.protocol !== 'socks5:' || net.isIP(targetHost)) return targetHost;
   if (signal?.aborted) throw new Error('Request aborted');
   const lookupFn = typeof dnsLookup === 'function' ? dnsLookup : dns.promises.lookup;
@@ -292,7 +311,7 @@ function runTunnelHandshake(socket, { connectEvent = 'connect', signal, timeoutM
   });
 }
 
-export function openSocks5Tunnel(proxyInfo, targetHost, targetPort, signal, timeoutMs) {
+export function openSocks5Tunnel(proxyInfo, targetHost, targetPort, signal, timeoutMs, lookup = null) {
   if (signal?.aborted) return Promise.reject(new Error('Request aborted'));
   if (!targetHost || /[\u0000-\u001f\u007f\s]/.test(targetHost) || !Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) {
     return Promise.reject(new Error('Invalid SOCKS5 target'));
@@ -304,7 +323,7 @@ export function openSocks5Tunnel(proxyInfo, targetHost, targetPort, signal, time
   let connectReq;
   try { connectReq = buildSocks5ConnectRequest(targetHost, targetPort); } catch (err) { return Promise.reject(err); }
 
-  const socket = net.connect({ host: proxyInfo.hostname, port: proxyInfo.port });
+  const socket = net.connect({ host: proxyInfo.hostname, port: proxyInfo.port, ...(lookup ? { lookup } : {}) });
   let stage = 'greeting', needTail = 0, rxBuf = Buffer.alloc(0);
   return runTunnelHandshake(socket, {
     signal, timeoutMs, proxyInfo, timeoutMsg: 'SOCKS5 handshake timed out', prematureMsg: 'SOCKS5 proxy closed during handshake',
@@ -349,13 +368,13 @@ export function openSocks5Tunnel(proxyInfo, targetHost, targetPort, signal, time
   });
 }
 
-export function openConnectTunnel(proxyInfo, authority, proxyAuthHeader, signal, timeoutMs, tlsOptions) {
+export function openConnectTunnel(proxyInfo, authority, proxyAuthHeader, signal, timeoutMs, tlsOptions, lookup = null) {
   if (signal?.aborted) return Promise.reject(new Error('Request aborted'));
   if (!authority || /[\r\n\0\s]/.test(authority)) return Promise.reject(new Error('Invalid CONNECT target authority'));
   const isHttpsProxy = proxyInfo.protocol === 'https:';
   const socket = isHttpsProxy
-    ? tls.connect({ host: proxyInfo.hostname, port: proxyInfo.port, servername: net.isIP(proxyInfo.hostname) ? undefined : proxyInfo.hostname, ...(tlsOptions || {}), rejectUnauthorized: true })
-    : net.connect({ host: proxyInfo.hostname, port: proxyInfo.port });
+    ? tls.connect({ host: proxyInfo.hostname, port: proxyInfo.port, servername: net.isIP(proxyInfo.hostname) ? undefined : proxyInfo.hostname, ...(tlsOptions || {}), ...(lookup ? { lookup } : {}), rejectUnauthorized: true })
+    : net.connect({ host: proxyInfo.hostname, port: proxyInfo.port, ...(lookup ? { lookup } : {}) });
   let headerBuf = Buffer.alloc(0);
 
   return runTunnelHandshake(socket, {
@@ -475,7 +494,7 @@ function parseTargetAndHeaders(urlStr, init) {
   return { target, targetHost, targetPort, formattedHost, reqHeaders, bodyBuf };
 }
 
-function dispatchNodeHttpRequest({ init, bodyBuf, maxBytes, formatErr, getExtraResources, createRequest }) {
+function dispatchNodeHttpRequest({ init, bodyBuf, maxBytes, formatErr, getExtraResources, createRequest, strictLoopback = false, targetUrl = null }) {
   const signal = init?.signal || null;
   const safeFormat = typeof formatErr === 'function' ? formatErr : (err) => err;
   return new Promise((resolve, reject) => {
@@ -501,6 +520,17 @@ function dispatchNodeHttpRequest({ init, bodyBuf, maxBytes, formatErr, getExtraR
       if (settled) { incomingRes.on('error', () => {}); incomingRes.destroy(); return; }
       activeIncomingRes = incomingRes;
       const status = Number(incomingRes.statusCode) || 0;
+      if (strictLoopback && status >= 300 && status < 400) {
+        const rawLoc = incomingRes.headers?.location;
+        const loc = Array.isArray(rawLoc) ? rawLoc[0] : rawLoc;
+        if (loc) {
+          let nextUrl = null;
+          try { nextUrl = new URL(String(loc), targetUrl || undefined); } catch {}
+          if (!nextUrl || (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') || !isExplicitLoopbackHost(nextUrl.hostname)) {
+            return failBeforeResponse(new Error('offline_loopback_only'));
+          }
+        }
+      }
       if ((init?.redirect || 'error') !== 'manual' && status >= 300 && status < 400) return failBeforeResponse(new Error(`Redirect blocked (HTTP ${status})`));
       const { streamForBody, decompressor } = buildDecodedBodyStream(incomingRes, maxBytes);
       decompressorRef = decompressor; activeBodyStream = streamForBody;
@@ -524,6 +554,10 @@ export async function fetchViaProxy(urlStr, init = {}, proxyInfo, opts = {}) {
   if (signal?.aborted) throw new Error('Request aborted');
   const { target, targetHost, targetPort, formattedHost, reqHeaders, bodyBuf } = parseTargetAndHeaders(urlStr, init);
 
+  const strictLoopback = isStrictLoopbackOnly(opts);
+  if (strictLoopback && (!isExplicitLoopbackHost(targetHost) || !proxyInfo?.hostname || !isExplicitLoopbackHost(proxyInfo.hostname))) {
+    throw new Error('offline_loopback_only');
+  }
   if (opts.allowInsecureHttp === false && target.protocol === 'http:' && !isExplicitLoopbackHost(targetHost)) {
     throw new Error('Plain HTTP requires allowInsecureHttp');
   }
@@ -535,10 +569,16 @@ export async function fetchViaProxy(urlStr, init = {}, proxyInfo, opts = {}) {
   let validPin = '';
   if (cleanPin) {
     if (net.isIP(cleanPin) === 0) throw new Error('Invalid pinned IP address');
+    if (strictLoopback && !isLoopbackIp(cleanPin)) throw new Error('offline_loopback_only');
     if (isBlockedSsrfHost(cleanPin) || (opts.allowPrivateIp === false && isPrivateOrReservedIp(cleanPin))) {
       throw new Error('Blocked target host for proxy request (SSRF protection)');
     }
-    validPin = !isBlockedSsrfHost(cleanPin) && !isPrivateOrReservedIp(cleanPin) ? cleanPin : '';
+    validPin = !isBlockedSsrfHost(cleanPin) && (strictLoopback ? isLoopbackIp(cleanPin) : !isPrivateOrReservedIp(cleanPin)) ? cleanPin : '';
+  }
+  const loopbackLookup = strictLoopback ? createStrictLoopbackLookup(opts.dnsLookup) : null;
+  if (strictLoopback && !validPin) {
+    const verifiedIps = await resolveVerifiedLoopbackAddresses(targetHost, { dnsLookup: opts.dnsLookup });
+    validPin = verifiedIps[0];
   }
   const pinAuthHost = validPin ? (validPin.includes(':') ? `[${validPin}]` : validPin) : '';
 
@@ -553,10 +593,10 @@ export async function fetchViaProxy(urlStr, init = {}, proxyInfo, opts = {}) {
 
   let tunnelSocket = null, tlsSocket = null;
   if (isSocks5) {
-    const socksConnectHost = validPin || (opts.unresolvedForProxy ? targetHost : await resolveSocks5ConnectHost(proxyInfo, targetHost, signal, opts.dnsLookup));
-    tunnelSocket = await openSocks5Tunnel(proxyInfo, socksConnectHost, targetPort, signal, socks5TimeoutMs);
+    const socksConnectHost = validPin || (opts.unresolvedForProxy ? targetHost : await resolveSocks5ConnectHost(proxyInfo, targetHost, signal, opts.dnsLookup, strictLoopback));
+    tunnelSocket = await openSocks5Tunnel(proxyInfo, socksConnectHost, targetPort, signal, socks5TimeoutMs, loopbackLookup);
   } else if (isHttpsTarget) {
-    tunnelSocket = await openConnectTunnel(proxyInfo, `${pinAuthHost || formattedHost}:${targetPort}`, proxyAuthHeader, signal, connectTimeoutMs, tlsOptions);
+    tunnelSocket = await openConnectTunnel(proxyInfo, `${pinAuthHost || formattedHost}:${targetPort}`, proxyAuthHeader, signal, connectTimeoutMs, tlsOptions, loopbackLookup);
   }
   if (tunnelSocket && (tunnelSocket.__opHandoverErr || tunnelSocket.destroyed)) {
     const err = tunnelSocket.__opHandoverErr || new Error('Proxy tunnel closed');
@@ -565,7 +605,7 @@ export async function fetchViaProxy(urlStr, init = {}, proxyInfo, opts = {}) {
   }
 
   return await dispatchNodeHttpRequest({
-    init, bodyBuf, maxBytes,
+    init, bodyBuf, maxBytes, strictLoopback, targetUrl: target,
     formatErr: (err) => redactProxyError(err, proxyInfo),
     getExtraResources: () => [tlsSocket, tunnelSocket],
     createRequest: (onResponse) => {
@@ -585,6 +625,7 @@ export async function fetchViaProxy(urlStr, init = {}, proxyInfo, opts = {}) {
       const reqFn = proxyInfo.protocol === 'https:' ? https.request : http.request;
       return reqFn({
         host: proxyInfo.hostname, port: proxyInfo.port, method, path: target.href, headers: httpHeaders, agent: false,
+        ...(loopbackLookup ? { lookup: loopbackLookup } : {}),
         ...(proxyInfo.protocol === 'https:' ? { servername: net.isIP(proxyInfo.hostname) ? '' : proxyInfo.hostname, ...(tlsOptions || {}), rejectUnauthorized: true } : {}),
       }, onResponse);
     },
@@ -596,11 +637,18 @@ export async function fetchPinnedDirect(targetUrl, init = {}, pinnedIp, opts = {
   if (signal?.aborted) throw new Error('Request aborted');
   const { target, targetHost, targetPort, reqHeaders, bodyBuf } = parseTargetAndHeaders(targetUrl, init);
 
+  const strictLoopback = isStrictLoopbackOnly(opts);
+  if (strictLoopback && !isExplicitLoopbackHost(targetHost)) {
+    throw new Error('offline_loopback_only');
+  }
   if (opts.allowInsecureHttp === false && target.protocol === 'http:' && !isExplicitLoopbackHost(targetHost)) {
     throw new Error('Plain HTTP requires allowInsecureHttp');
   }
   const cleanIp = String(pinnedIp || '').replace(/^\[|\]$/g, '').trim();
   if (!cleanIp || net.isIP(cleanIp) === 0) throw new Error('Invalid pinned IP address');
+  if (strictLoopback && !isLoopbackIp(cleanIp)) {
+    throw new Error('offline_loopback_only');
+  }
   if (isBlockedSsrfHost(cleanIp) || (net.isIP(targetHost) !== 0 && isClashFakeIp(targetHost))) {
     throw new Error('Blocked target host (SSRF)');
   }
@@ -616,9 +664,10 @@ export async function fetchPinnedDirect(targetUrl, init = {}, pinnedIp, opts = {
   const tlsOptions = opts.tlsOptions || null;
 
   return await dispatchNodeHttpRequest({
-    init, bodyBuf, maxBytes,
+    init, bodyBuf, maxBytes, strictLoopback, targetUrl: target,
     createRequest: (onResponse) => reqFn({
       host: cleanIp, port: targetPort, method, path: `${target.pathname || '/'}${target.search || ''}`, headers: reqHeaders, agent: false,
+      ...(strictLoopback ? { lookup: createStrictLoopbackLookup(opts.dnsLookup) } : {}),
       ...(isHttps ? { servername, ...(tlsOptions || {}), rejectUnauthorized: true } : {}),
     }, onResponse),
   });

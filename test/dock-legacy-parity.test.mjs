@@ -534,11 +534,11 @@ test('4. End-to-end Dock UI roundtrip: AI translation/cache/diagnose/suggester, 
     assert.ok(inlineDiffRow, 'Workspace models subtab must render inlineDiff switch row');
     const inlineDiffSw = inlineDiffRow.querySelector('[role="switch"]');
     assert.ok(inlineDiffSw, 'inlineDiff row must contain a switch control');
-    assert.equal(inlineDiffSw.getAttribute('aria-checked'), 'true', 'inlineDiff must default to on');
+    assert.equal(inlineDiffSw.getAttribute('aria-checked'), 'false', 'inlineDiff must default to off');
     inlineDiffSw.click();
-    assert.equal(dock.getState().config.inlineDiff, 'off', 'Clicking inlineDiff switch must patch inlineDiff=off');
+    assert.equal(dock.getState().config.inlineDiff, 'on', 'Clicking inlineDiff switch must patch inlineDiff=on');
     inlineDiffSw.click();
-    assert.equal(dock.getState().config.inlineDiff, 'on', 'Clicking inlineDiff switch again must patch inlineDiff=on');
+    assert.equal(dock.getState().config.inlineDiff, 'off', 'Clicking inlineDiff switch again must patch inlineDiff=off');
 
     const strictFocusRow = mainEl.querySelector('[data-prism-key="strictInputFocus"]');
     assert.ok(strictFocusRow, 'Workspace models subtab must render strictInputFocus switch row');

@@ -79,9 +79,11 @@ function validatePreservedCatalogPack(rawPack, searchDirs) {
   const license = typeof rawPack.license === 'string' ? rawPack.license.trim() : '';
   if (!license || license.length > 80) throw new Error(`invalid_existing_dlc_pack_license:${id}`);
   const url = typeof rawPack.url === 'string' ? rawPack.url.trim() : '';
-  let parsedUrl;
-  try { parsedUrl = new URL(url); } catch { parsedUrl = null; }
-  if (!parsedUrl || parsedUrl.protocol !== 'https:') throw new Error(`invalid_existing_dlc_pack_url:${id}`);
+  if (url) {
+    let parsedUrl;
+    try { parsedUrl = new URL(url); } catch { parsedUrl = null; }
+    if (!parsedUrl || parsedUrl.protocol !== 'https:') throw new Error(`invalid_existing_dlc_pack_url:${id}`);
+  }
   const sha256 = typeof rawPack.sha256 === 'string' ? rawPack.sha256.trim().toLowerCase() : '';
   if (!SHA256_HEX_RE.test(sha256)) throw new Error(`invalid_existing_dlc_pack_sha256:${id}`);
 
@@ -250,8 +252,8 @@ function makeManifest(files) {
     version: PACK_VERSION,
     compat: { minPrismVersion: '1.0.9' },
     license: 'GPL-3.0-only',
-    upstream: 'https://github.com/RMvdesi/prism-periodic-console',
-    repository: 'https://github.com/RMvdesi/prism-periodic-console',
+    upstream: '',
+    repository: '',
     description: '3D Periodic Keyboard UI add-on (GPL-3.0-only), integrated from RMvdesi/prism-periodic-console.',
     integrity: {
       algorithm: 'sha256',
@@ -284,7 +286,7 @@ export function buildPeriodic3dZip({ rootDir = ROOT_DIR, outDir = null, mergeMan
     version: PACK_VERSION, license: manifest.license, upstream: manifest.upstream,
     repository: manifest.repository, description: manifest.description,
     minPrismVersion: manifest.compat.minPrismVersion,
-    url: `https://rmvdesi.github.io/obsidian-prism/dlc/${path.basename(zipPath)}`,
+    url: '',
     sha256: packageSha256, sizeBytes: zip.length, bytes: zip.length, files: [...files.keys()],
     entries: buildZipEntriesSummary(entries),
   };
@@ -410,9 +412,7 @@ export function buildWallpaperSceneEngineZip({
   const zipName = `${ENGINE_PACK_ID}-v${packVersion}.zip`;
   const zipPath = path.join(resolvedOut, zipName);
   fs.writeFileSync(zipPath, zip);
-  const tag = String(releaseTag || '').trim() || `v${packVersion}`;
-  const resolvedUrl = String(url || '').trim()
-    || `https://github.com/RMvdesi/obsidian-prism/releases/download/${encodeURIComponent(tag)}/${zipName}`;
+  const resolvedUrl = String(url || '').trim();
   const summary = {
     id: ENGINE_PACK_ID,
     kind: manifest.kind,

@@ -1622,20 +1622,21 @@ test('Privacy hardline: autoUpdate="off" performs 0 background git fetch / GitHu
     assert.equal(gitFetchCalls, 0, 'updateChannel broadcast switch must NOT trigger git fetch when autoUpdate=off');
     assert.equal(releaseApiCalls, 0, 'updateChannel broadcast switch must NOT trigger GitHub API when autoUpdate=off');
 
-    // 4) Manual user-triggered check-update MUST still work normally even when autoUpdate=off
+    // 4) Manual check-update stays strictly offline-disabled with 0 git fetch / GitHub API calls
     const manualRes = await daemon.executeRepoAction({ action: 'check-update', manual: true, force: true });
     assert.equal(manualRes.ok, true);
     assert.equal(manualRes.action, 'check-update');
-    assert.equal(manualRes.hasUpdate, true);
-    assert.equal(manualRes.latestVersion, '1.0.9');
-    assert.equal(gitFetchCalls, 1, 'Manual check-update must run git fetch once');
-    assert.equal(releaseApiCalls, 1, 'Manual check-update must call updateService.checkForUpdates once');
+    assert.equal(manualRes.disabled, true);
+    assert.equal(manualRes.offline, true);
+    assert.equal(manualRes.hasUpdate, false);
+    assert.equal(gitFetchCalls, 0, 'Manual check-update must never run git fetch offline');
+    assert.equal(releaseApiCalls, 0, 'Manual check-update must never call GitHub API offline');
 
-    // 5) Enabling autoUpdate='on' allows scheduled periodic timer (min 1000ms) to resume background checks
+    // 5) Even if autoUpdate='on' is toggled in config, offline fork never runs background git fetch or GitHub API checks
     global.__prismPrivacyCfg = { ...global.__prismPrivacyCfg, autoUpdate: 'on' };
-    await new Promise((r) => setTimeout(r, 1120));
-    assert.ok(gitFetchCalls >= 2, 'Scheduled timer must resume once autoUpdate=on');
-    assert.ok(releaseApiCalls >= 2, 'Scheduled timer must query updates once autoUpdate=on');
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(gitFetchCalls, 0, 'Scheduled timer must never run git fetch offline');
+    assert.equal(releaseApiCalls, 0, 'Scheduled timer must never call GitHub API offline');
   } finally {
     delete global.__prismPrivacyCfg;
     if (daemon) await daemon.stop(false).catch(() => {});

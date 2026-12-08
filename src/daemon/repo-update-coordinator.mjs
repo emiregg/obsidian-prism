@@ -1,89 +1,20 @@
 // Obsidian Prism 更新检查、Git 热更协调与 Repo Action 统一分发引擎（Tier 1，无原型 Mixin，由 UpdateStorageSubsystem 组合调用）
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isBlockedUncPath } from '../../vendor/omni-viewer/omni-server.mjs';
-import { RELEASES_PAGE_URL } from '../../sidecars/daemon/update-service.mjs';
-import { createProxyFetch } from '../../sidecars/daemon/proxy-fetch.mjs';
-import { sanitizeSecretText } from '../../sidecars/daemon/redact.mjs';
-import { copyUpdatedRuntimeFromRepo } from '../platform/repo-sync.cjs';
 import { PKG_VERSION } from './constants.mjs';
 import { execGit, sanitizeGitRemoteUrl } from './fs-atomic.mjs';
-import { readProxySnapshotSync, resolveNetworkProxyPaths } from './network-proxy-store.mjs';
 
-const GIT_PROXY_ENV_KEYS = ['HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy'];
-const GIT_PROXY_ENV_UPPER = new Set(['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']);
-
-/** 解析 Git 代理配置来源：显式 thought/proxy 文件优先，其次 rootDir 本地配置，最后回落到 ~/.gemini/config。 */
-function resolveRepoProxyFiles(upd) {
-  const explicitThought = [upd?.thoughtConfigFile, upd?._thoughtConfigFile, upd?.channelOrchestrator?.services?._lazyThoughtService?.configFile]
-    .find((p) => typeof p === 'string' && p.trim());
-  const explicitProxy = [upd?.proxyConfigFile, upd?._proxyConfigFile].find((p) => typeof p === 'string' && p.trim());
-  let thoughtConfigFile = explicitThought ? explicitThought.trim() : '';
-  if (!thoughtConfigFile && !explicitProxy && !upd?.configDir && !upd?.legacyConfigDir && upd?.rootDir) {
-    const localThought = path.join(upd.rootDir, 'obsidian-prism-thought.json');
-    if (fs.existsSync(localThought) || fs.existsSync(path.join(upd.rootDir, 'obsidian-prism-proxy.json'))) thoughtConfigFile = localThought;
-  }
-  const { proxyFile, thoughtFile } = resolveNetworkProxyPaths({
-    proxyConfigFile: explicitProxy ? explicitProxy.trim() : undefined,
-    thoughtConfigFile: thoughtConfigFile || undefined,
-    configDir: upd?.configDir,
-    legacyConfigDir: upd?.legacyConfigDir,
-  });
-  // 仅在无显式来源时执行一次性迁移，避免测试中反复覆写 thought 配置被旧快照遮蔽。
-  const snapshot = readProxySnapshotSync({ proxyConfigFile: proxyFile, thoughtConfigFile: thoughtFile, migrate: !explicitThought && !explicitProxy });
-  return {
-    proxyMode: snapshot.proxyMode || '',
-    explicitProxy: explicitProxy ? explicitProxy.trim() : undefined,
-    explicitThought: thoughtConfigFile || undefined,
-  };
-}
-
-async function resolveGitProxyExecOpts(upd, rawRemoteUrl, baseNetGitCfg = [], repoDir = '') {
-  const extraConfigs = [...baseNetGitCfg];
-  if (!rawRemoteUrl || !/^(?:https?|ssh|git):\/\/|^[^/\\:\s]+@[^/\\:\s]+:/i.test(rawRemoteUrl)) return { extraConfigs, envOverride: null };
-  const { proxyMode, explicitProxy, explicitThought } = resolveRepoProxyFiles(upd);
-  const baseEnv = upd?._env || process.env;
-  if (proxyMode === 'direct') {
-    const cleanEnv = { ...baseEnv };
-    for (const k of Object.keys(cleanEnv)) { if (GIT_PROXY_ENV_UPPER.has(k.toUpperCase())) delete cleanEnv[k]; }
-    extraConfigs.push('-c', 'http.proxy=', '-c', 'https.proxy=');
-    try {
-      const proxyKeysOut = await execGit(['config', '--name-only', '--get-regexp', '^(http|remote)\\..*\\.proxy$'], repoDir || upd?.rootDir || process.cwd(), 2000);
-      for (const k of proxyKeysOut.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) extraConfigs.push('-c', `${k}=`);
-    } catch {}
-    return { extraConfigs, envOverride: cleanEnv };
-  }
-  try {
-    const pf = createProxyFetch({
-      proxyConfigFile: explicitProxy || undefined,
-      thoughtConfigFile: explicitThought || undefined,
-      configDir: upd?.configDir || undefined,
-      legacyConfigDir: upd?.legacyConfigDir,
-      env: baseEnv,
-      ...(typeof upd?._execFileAsyncFn === 'function' ? { execFileAsyncFn: upd._execFileAsyncFn } : {}),
-    });
-    const proxyInfo = await pf.resolveProxyForUrl(/^https?:\/\//i.test(rawRemoteUrl) ? rawRemoteUrl : 'https://github.com/');
-    if (proxyInfo?.href) {
-      const nextEnv = { ...baseEnv };
-      for (const k of GIT_PROXY_ENV_KEYS) nextEnv[k] = proxyInfo.href;
-      return { extraConfigs, envOverride: nextEnv };
-    }
-  } catch {}
-  return { extraConfigs, envOverride: null };
-}
-
-function execGitWithProxy(upd, args, cwd, timeoutMs, extraConfigs = [], envOverride = null) {
-  if (typeof upd?._execGitFn === 'function') return upd._execGitFn(args, cwd, timeoutMs, extraConfigs, envOverride);
-  if (!envOverride) return execGit(args, cwd, timeoutMs, extraConfigs);
-  const cfgFlags = ['-c', 'protocol.ext.allow=never', '-c', 'submodule.recurse=false', '-c', 'core.fsmonitor=false', ...extraConfigs];
-  return new Promise((resolve, reject) => {
-    execFile('git', [...cfgFlags, ...args], { cwd, env: envOverride, encoding: 'utf8', windowsHide: true, timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
-      if (err) reject(new Error(String(stderr || err.message || 'git command failed').trim()));
-      else resolve(String(stdout || '').trim());
-    });
-  });
-}
+const OFFLINE_GIT_FLAGS = Object.freeze([
+  '-c', 'protocol.http.allow=never',
+  '-c', 'protocol.https.allow=never',
+  '-c', 'protocol.ssh.allow=never',
+  '-c', 'protocol.git.allow=never',
+  '-c', 'protocol.file.allow=never',
+  '-c', 'protocol.ext.allow=never',
+  '-c', 'fetch.negotiationAlgorithm=noop',
+]);
+const OFFLINE_GIT_ENV = Object.freeze({ GIT_ALLOW_PROTOCOL: '', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0' });
 
 export function resolveGitRepoDir(upd) {
   const candidates = [];
@@ -152,28 +83,28 @@ export async function inspectGitRepoState(upd, { fetchRemote = false } = {}) {
   let remoteUrl = '';
 
   try {
-    branch = (await execGit(['rev-parse', '--abbrev-ref', 'HEAD'], repoDir, 5000)) || 'HEAD';
+    branch = (await execGit(['rev-parse', '--abbrev-ref', 'HEAD'], repoDir, 5000, OFFLINE_GIT_FLAGS, OFFLINE_GIT_ENV)) || 'HEAD';
   } catch {
     branch = 'main';
   }
   try {
-    commit = await execGit(['rev-parse', '--short', 'HEAD'], repoDir, 5000);
+    commit = await execGit(['rev-parse', '--short', 'HEAD'], repoDir, 5000, OFFLINE_GIT_FLAGS, OFFLINE_GIT_ENV);
   } catch {
     commit = 'uncommitted';
   }
   try {
-    const porcelain = await execGit(['status', '--porcelain'], repoDir, 5000);
+    const porcelain = await execGit(['status', '--porcelain'], repoDir, 5000, OFFLINE_GIT_FLAGS, OFFLINE_GIT_ENV);
     dirty = Boolean(porcelain.trim());
   } catch {}
 
   let isNetworkRemote = false;
   let blockedUnc = false;
   try {
-    const remotesRaw = await execGit(['remote'], repoDir, 4000);
+    const remotesRaw = await execGit(['remote'], repoDir, 4000, OFFLINE_GIT_FLAGS, OFFLINE_GIT_ENV);
     const remotes = remotesRaw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     if (remotes.length > 0) {
       remoteName = remotes.includes('origin') ? 'origin' : remotes[0];
-      const rawRemoteUrl = await execGit(['remote', 'get-url', remoteName], repoDir, 4000).catch(() => '');
+      const rawRemoteUrl = await execGit(['remote', 'get-url', remoteName], repoDir, 4000, OFFLINE_GIT_FLAGS, OFFLINE_GIT_ENV).catch(() => '');
       if (rawRemoteUrl && isBlockedUncPath(rawRemoteUrl)) {
         blockedUnc = true;
       } else {
@@ -187,21 +118,20 @@ export async function inspectGitRepoState(upd, { fetchRemote = false } = {}) {
   const safeRepoName = path.basename(repoDir);
   const hasRemote = Boolean(!blockedUnc && remoteName && remoteUrl);
 
-  let ahead = 0;
-  let behind = 0;
+  let ahead = hasRemote ? null : 0;
+  let behind = hasRemote ? null : 0;
+  let comparisonAvailable = !hasRemote;
   if (hasRemote) {
-    if (fetchRemote) {
-      try {
-        const proxyExec = await resolveGitProxyExecOpts(upd, remoteUrl, netGitCfg, repoDir);
-        await execGitWithProxy(upd, ['fetch', '--quiet', '--no-recurse-submodules', remoteName], repoDir, 8000, proxyExec.extraConfigs, proxyExec.envOverride);
-      } catch {}
-    }
+    // Offline mode: never execute `git fetch` (ignore fetchRemote).
     try {
       const targetRef = branch && branch !== 'HEAD' ? `${remoteName}/${branch}` : '@{u}';
-      const counts = await execGit(['rev-list', '--left-right', '--count', `HEAD...${targetRef}`], repoDir, 5000);
+      const counts = await execGit(['rev-list', '--left-right', '--count', `HEAD...${targetRef}`], repoDir, 5000, OFFLINE_GIT_FLAGS, OFFLINE_GIT_ENV);
       const parts = counts.split(/\s+/).map((x) => parseInt(x, 10));
-      if (Number.isInteger(parts[0])) ahead = parts[0];
-      if (Number.isInteger(parts[1])) behind = parts[1];
+      if (Number.isInteger(parts[0]) && Number.isInteger(parts[1])) {
+        ahead = parts[0];
+        behind = parts[1];
+        comparisonAvailable = true;
+      }
     } catch {}
   }
 
@@ -216,6 +146,7 @@ export async function inspectGitRepoState(upd, { fetchRemote = false } = {}) {
     remoteUrl,
     hasRemote,
     noRemote: !hasRemote,
+    comparisonAvailable,
     ahead,
     behind,
     netGitCfg,
@@ -241,96 +172,14 @@ function getChannelIdsSig(cdpMod) {
     .join(',');
 }
 
-export async function executeGitPullHotReload(upd, gitState, actionName = 'pull') {
-  const { repoDir, repoPath, branch, commit: prevCommit, dirty, remoteName, remoteUrl, netGitCfg } = gitState;
-  const cdp = upd.getCdp();
-  try {
-    const prevFullSha = await execGit(['rev-parse', 'HEAD'], repoDir, 5000).catch(() => '');
-    const pullArgs =
-      branch && branch !== 'HEAD'
-        ? ['pull', '--ff-only', '--no-recurse-submodules', remoteName, branch]
-        : ['pull', '--ff-only', '--no-recurse-submodules'];
-    const proxyExec = await resolveGitProxyExecOpts(upd, remoteUrl, netGitCfg, repoDir);
-    const pullOut = await execGitWithProxy(upd, pullArgs, repoDir, 15000, proxyExec.extraConfigs, proxyExec.envOverride);
-    const nextCommit = await execGit(['rev-parse', '--short', 'HEAD'], repoDir, 5000).catch(() => prevCommit);
-    const nextFullSha = await execGit(['rev-parse', 'HEAD'], repoDir, 5000).catch(() => prevFullSha);
-    const updated = Boolean(nextCommit && nextCommit !== prevCommit);
-
-    let changedFiles = [];
-    if (prevFullSha && nextFullSha && prevFullSha !== nextFullSha) {
-      try {
-        const diffOut = await execGit(['diff', '--name-only', `${prevFullSha}..${nextFullSha}`], repoDir, 5000);
-        changedFiles = diffOut.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-      } catch {}
-    }
-    const prevVersion = cdp?.PLUGIN_VERSION || PKG_VERSION;
-    const prevChannelSig = getChannelIdsSig(cdp);
-    const needsHardReload = changedFiles.some((f) => isCoreDaemonReloadPath(f));
-
-    let hotReloaded = false;
-    if (updated) {
-      copyUpdatedRuntimeFromRepo(repoDir, upd.rootDir, cdp.SYNC_ROOT_FILES, {
-        syncSubdirs: cdp.SYNC_SUBDIRS,
-      });
-    }
-    upd._suppressAutoDriftRestart = true;
-    try {
-      upd.invokeRebuildBundle({ forceReloadCdp: updated });
-    } finally {
-      upd._suppressAutoDriftRestart = false;
-    }
-    const latestCdp = upd.getCdp();
-    const nextVersion = latestCdp?.PLUGIN_VERSION || PKG_VERSION;
-    const nextChannelSig = getChannelIdsSig(latestCdp);
-    const versionChanged = Boolean(updated && prevVersion && nextVersion && prevVersion !== nextVersion);
-    const channelsChanged = Boolean(updated && prevChannelSig && nextChannelSig && prevChannelSig !== nextChannelSig);
-    const shouldRestartDaemon = Boolean(
-      updated && (needsHardReload || versionChanged || channelsChanged || changedFiles.length === 0)
-    );
-    const activeItems = [...upd.getSessions().values()].filter((item) => item && !item.session.closed);
-    if (activeItems.length > 0) {
-      await Promise.allSettled(activeItems.map((item) => upd.invokeApplyToEntry(item)));
-      hotReloaded = true;
-    }
-
-    let daemonRestartScheduled = false;
-    if (shouldRestartDaemon && typeof upd.scheduleDaemonRestart === 'function') {
-      const restartRes = upd.scheduleDaemonRestart({
-        reason: needsHardReload
-          ? 'git-core-update'
-          : channelsChanged
-            ? 'git-channels-update'
-            : versionChanged
-              ? 'git-version-update'
-              : 'git-update',
-      });
-      daemonRestartScheduled = Boolean(restartRes?.scheduled);
-    }
-
-    return {
-      ok: true, action: actionName, isGitRepo: true, repoPath, branch, prevCommit,
-      commit: nextCommit, shortHash: nextCommit, dirty, remoteName, remoteUrl,
-      hasRemote: true, noRemote: false, ahead: 0, behind: 0, hasUpdates: false, upToDate: true,
-      updated, hotReloaded, needsHardReload, needsHardReloadHint: needsHardReload,
-      shouldRestartDaemon, daemonRestartScheduled, changedFiles, version: nextVersion,
-      message: sanitizeSecretText(pullOut || (updated ? `Updated ${prevCommit} -> ${nextCommit}` : 'Already up to date')),
-    };
-  } catch (err) {
-    const safeErr = sanitizeSecretText(err?.message || 'git pull --ff-only failed');
-    return {
-      ok: false, action: actionName, isGitRepo: true, repoPath, branch,
-      commit: prevCommit, shortHash: prevCommit,
-      dirty,
-      remoteName,
-      remoteUrl,
-      hasRemote: true,
-      noRemote: false,
-      updated: false,
-      version: cdp?.PLUGIN_VERSION || PKG_VERSION,
-      error: safeErr,
-      message: safeErr,
-    };
-  }
+export async function executeGitPullHotReload(_upd, _gitState, actionName = 'pull') {
+  return {
+    ok: false,
+    action: actionName,
+    updated: false,
+    error: 'git_network_disabled_offline',
+    message: 'Remote git sync is disabled in offline mode',
+  };
 }
 
 export function getUpdateChannelSetting(upd, cfgOverride = null) {
@@ -395,103 +244,54 @@ export function buildCombinedUpdateStatus(
   const hotReloadCapable = isGitRemote ? true : Boolean(rel.hotReloadCapable);
   const manualRequired = isGitRemote ? false : Boolean(rel.manualRequired);
   return {
-    ok: true, action, channel, updateChannel, isPrerelease, currentVersion,
-    latestVersion: rel.latestVersion || currentVersion, latestTag: rel.latestTag || null,
-    hasUpdate, autoUpdate, mode, hotReloadCapable, manualRequired,
-    releaseUrl: rel.releaseUrl || RELEASES_PAGE_URL, downloadUrl: rel.downloadUrl || null,
-    checkedAt: rel.checkedAt || (isGitRemote ? Date.now() : null),
-    applying: Boolean(upd.updateService?.applying), lastError: rel.lastError || rel.error || null,
+    ok: true, disabled: true, offline: true, action, channel, updateChannel, isPrerelease: false, currentVersion,
+    latestVersion: currentVersion, latestTag: null,
+    hasUpdate: false, autoUpdate, mode: 'offline', hotReloadCapable: false, manualRequired: false,
+    releaseUrl: '', downloadUrl: null,
+    checkedAt: rel.checkedAt || null,
+    applying: false, lastError: null,
     isGitRepo: Boolean(gitState?.isGitRepo), hasRemote: isGitRemote,
     behind: Number(gitState?.behind || 0),
     branch: gitState?.branch || 'standalone', commit: gitState?.commit || currentVersion,
   };
 }
 
-function maybeScheduleReleaseRestart(upd, applyRes, reason) {
-  if (
-    applyRes?.ok &&
-    applyRes?.applied &&
-    applyRes?.mode !== 'installer' &&
-    !applyRes?.scheduled &&
-    typeof upd?.scheduleDaemonRestart === 'function'
-  ) {
-    return Boolean(upd.scheduleDaemonRestart({ reason })?.scheduled);
-  }
-  return false;
-}
-
-export async function runUpdateCheck(upd, { force = false, manual = false, allowAutoApply = false, channel = null } = {}) {
+export async function runUpdateCheck(upd, { manual = false, channel = null } = {}) {
   const explicitChannel = channel === 'beta' || channel === 'stable' ? channel : null;
-  const { channel: activeChannel, changed: channelChanged } = explicitChannel
+  const { channel: activeChannel } = explicitChannel
     ? syncUpdateServiceChannel(upd, { updateChannel: explicitChannel })
     : syncUpdateServiceChannel(upd);
-  const effectiveForce = Boolean(force || channelChanged);
-  if (upd._updateCheckInFlight && !channelChanged && upd._updateCheckInFlightChannel === activeChannel) {
-    return upd._updateCheckInFlight;
-  }
-  const run = async () => {
-    try {
-      const gitState = await upd.inspectGitRepoState({ fetchRemote: true });
-      let relState = null;
-      try {
-        relState = await upd.updateService.checkForUpdates({
-          force: effectiveForce,
-          manual,
-          channel: activeChannel,
-        });
-      } catch (err) {
-        relState = {
-          ...(upd.updateService?.getStatus?.() || {}),
-          channel: activeChannel,
-          ok: false,
-          lastError: String(err?.message || err || 'check_failed'),
-        };
-      }
-      const combined = buildCombinedUpdateStatus(upd, {
-        relState,
-        gitState,
-        action: manual ? 'check-update' : 'update-status',
-        channelOverride: activeChannel,
-      });
-      const svcChannel = upd.updateService?.channel;
-      const channelStillCurrent = !svcChannel || svcChannel === activeChannel;
-      if (channelStillCurrent && (getUpdateChannelSetting(upd) === activeChannel || explicitChannel !== null)) {
-        upd._lastUpdateState = combined;
-      }
-
-      if (channelStillCurrent && allowAutoApply && getAutoUpdateSetting(upd) === 'on' && combined.hasUpdate) {
-        if (gitState.hasRemote && gitState.behind > 0) {
-          const pullRes = await executeGitPullHotReload(upd, gitState, 'apply-update');
-          upd._lastUpdateState = {
-            ...combined,
-            hasUpdate: false,
-            behind: 0,
-            commit: pullRes.commit || combined.commit,
-            lastAutoApply: pullRes,
-          };
-        } else if (!gitState.hasRemote && relState?.hasUpdate) {
-          const applyRes = await upd.updateService.applyReleaseUpdate({ confirm: true, auto: true });
-          const daemonRestartScheduled = maybeScheduleReleaseRestart(upd, applyRes, 'release-auto-update');
-          const mergedApply = daemonRestartScheduled ? { ...applyRes, daemonRestartScheduled } : applyRes;
-          upd._lastUpdateState = {
-            ...combined,
-            lastError: mergedApply.ok ? null : mergedApply.error || combined.lastError,
-            lastAutoApply: mergedApply,
-          };
-        }
-      }
-      return channelStillCurrent ? upd._lastUpdateState || combined : combined;
-    } finally {
-      if (upd._updateCheckInFlight === p) {
-        upd._updateCheckInFlight = null;
-        upd._updateCheckInFlightChannel = null;
-      }
-    }
+  const cdp = upd.getCdp();
+  const currentVersion = cdp?.PLUGIN_VERSION || upd.updateService?.currentVersion || PKG_VERSION;
+  const out = {
+    ok: true,
+    disabled: true,
+    offline: true,
+    action: manual ? 'check-update' : 'update-status',
+    channel: activeChannel,
+    updateChannel: activeChannel,
+    isPrerelease: false,
+    currentVersion,
+    latestVersion: currentVersion,
+    latestTag: null,
+    hasUpdate: false,
+    autoUpdate: getAutoUpdateSetting(upd),
+    mode: 'offline',
+    hotReloadCapable: false,
+    manualRequired: false,
+    releaseUrl: '',
+    downloadUrl: null,
+    checkedAt: Date.now(),
+    applying: false,
+    lastError: null,
+    isGitRepo: false,
+    hasRemote: false,
+    behind: 0,
+    branch: 'standalone',
+    commit: currentVersion,
   };
-  const p = run();
-  upd._updateCheckInFlight = p;
-  upd._updateCheckInFlightChannel = activeChannel;
-  return p;
+  upd._lastUpdateState = out;
+  return out;
 }
 
 export async function executeRepoAction(upd, rawInput = {}, secondArg = undefined) {
@@ -548,137 +348,70 @@ export async function executeRepoAction(upd, rawInput = {}, secondArg = undefine
   }
   if (rawInput?.action === 'update-status') {
     const explicitChannel = extractExplicitUpdateChannel(rawInput);
-    const { channel, changed } = explicitChannel
+    const { channel } = explicitChannel
       ? syncUpdateServiceChannel(upd, { updateChannel: explicitChannel })
       : syncUpdateServiceChannel(upd);
     const gitState = await upd.inspectGitRepoState({ fetchRemote: false });
     const relState = upd.updateService?.getStatus?.() || null;
-    const hasFreshCached = Boolean(
-      upd._lastUpdateState &&
-        !changed &&
-        upd._lastUpdateState.channel === channel &&
-        upd._lastUpdateState.checkedAt
-    );
-    if (hasFreshCached) {
-      return {
-        ...upd._lastUpdateState,
-        action: 'update-status',
-        channel,
-        updateChannel: channel,
-        checking: false,
-        autoUpdate: getAutoUpdateSetting(upd),
-        applying: Boolean(upd.updateService?.applying),
-      };
-    }
     const baseState = buildCombinedUpdateStatus(upd, {
       relState,
       gitState,
       action: 'update-status',
       channelOverride: channel,
     });
-    const shouldAwaitFreshCheck = changed || (explicitChannel !== null && !baseState.checkedAt);
-    if (shouldAwaitFreshCheck) {
-      const rawWait = Number(rawInput?.waitTimeoutMs);
-      const waitMs = Number.isFinite(rawWait) && rawWait >= 0 ? Math.min(10000, rawWait) : 2500;
-      const checkPromise = upd.runUpdateCheck({
-        force: changed,
-        manual: false,
-        allowAutoApply: false,
-        channel,
-      });
-      let timedOut = false;
-      let timer = null;
-      const settled = await Promise.race([
-        checkPromise.then((res) => ({ done: true, res })).catch(() => ({ done: false, res: null })),
-        new Promise((resolve) => {
-          timer = setTimeout(() => {
-            timedOut = true;
-            resolve({ done: false, res: null });
-          }, waitMs);
-        }),
-      ]);
-      if (timer) clearTimeout(timer);
-      if (settled?.done && settled.res && settled.res.channel === channel) {
-        return {
-          ...settled.res,
-          action: 'update-status',
-          channel,
-          updateChannel: channel,
-          checking: false,
-          autoUpdate: getAutoUpdateSetting(upd),
-          applying: Boolean(upd.updateService?.applying),
-        };
-      }
-      return {
-        ...baseState,
-        action: 'update-status',
-        channel,
-        updateChannel: channel,
-        checking: Boolean(
-          timedOut || (upd._updateCheckInFlight && upd._updateCheckInFlightChannel === channel)
-        ),
-      };
-    }
-    if (!baseState.checkedAt && getAutoUpdateSetting(upd) === 'on') {
-      void upd.runUpdateCheck({ force: false, manual: false, allowAutoApply: false, channel }).catch(() => {});
-      return { ...baseState, checking: true };
-    }
     return { ...baseState, checking: false };
   }
   if (rawInput?.action === 'check-update') {
     const explicitChannel = extractExplicitUpdateChannel(rawInput);
     const res = await upd.runUpdateCheck({
-      force: rawInput?.force !== false,
+      force: false,
       manual: Boolean(rawInput?.manual),
       allowAutoApply: false,
       channel: explicitChannel,
     });
-    return { ...res, action: 'check-update' };
+    return { ...res, action: 'check-update', disabled: true, offline: true, releaseUrl: '' };
   }
   if (rawInput?.action === 'apply-update') {
-    if (rawInput?.confirm !== true) {
-      return { ok: false, action: 'apply-update', error: 'confirmation_required' };
-    }
     const explicitChannel = extractExplicitUpdateChannel(rawInput);
     const { channel } = explicitChannel
       ? syncUpdateServiceChannel(upd, { updateChannel: explicitChannel })
       : syncUpdateServiceChannel(upd);
-    const gitState = await upd.inspectGitRepoState({ fetchRemote: false });
-    if (gitState.blockedUnc) {
-      return { ok: false, action: 'apply-update', error: 'Remote UNC Git paths are blocked' };
-    }
-    if (gitState.hasRemote) {
-      const pullRes = await executeGitPullHotReload(upd, gitState, 'apply-update');
-      return {
-        ...pullRes,
-        channel,
-        mode: 'git',
-        hotReloadCapable: true,
-        targetVersion: pullRes.commit,
-      };
-    }
-    const applyRes = await upd.updateService.applyReleaseUpdate({ confirm: true, auto: false });
-    const daemonRestartScheduled = maybeScheduleReleaseRestart(upd, applyRes, 'release-update');
     const cdp = upd.getCdp();
     return {
-      ...applyRes,
-      ...(daemonRestartScheduled ? { daemonRestartScheduled } : {}),
+      ok: false,
+      applied: false,
+      disabled: true,
+      offline: true,
       action: 'apply-update',
       channel,
       currentVersion: cdp?.PLUGIN_VERSION || upd.updateService?.currentVersion || PKG_VERSION,
+      releaseUrl: '',
+      error: 'updates_disabled_offline',
     };
   }
 
   const cdp = upd.getCdp();
   const action = rawInput?.action === 'pull' || rawInput?.action === 'sync' ? 'pull' : 'status';
-  const gitState = await upd.inspectGitRepoState({ fetchRemote: action === 'status' });
+  if (action === 'pull') {
+    return {
+      ok: false,
+      action: 'pull',
+      updated: false,
+      disabled: true,
+      offline: true,
+      releaseUrl: '',
+      error: 'git_network_disabled_offline',
+      message: 'Remote git sync is disabled in offline mode',
+    };
+  }
+  const gitState = await upd.inspectGitRepoState({ fetchRemote: false });
   if (!gitState.isGitRepo) {
     const version = cdp?.PLUGIN_VERSION || PKG_VERSION;
     return {
       ok: true, action, isGitRepo: false, repoPath: path.basename(upd.rootDir), branch: 'standalone',
       commit: version, shortHash: version, dirty: false, remoteUrl: '',
       hasRemote: false, noRemote: true, ahead: 0, behind: 0, hasUpdates: false, upToDate: true, updated: false,
-      version, message: 'Installed standalone plugin (no linked Git repository)',
+      releaseUrl: '', version, message: 'Installed standalone plugin (no linked Git repository)',
     };
   }
   const base = { action, isGitRepo: true, repoPath: gitState.repoPath, branch: gitState.branch, commit: gitState.commit, shortHash: gitState.commit, dirty: gitState.dirty };
@@ -689,17 +422,25 @@ export async function executeRepoAction(upd, rawInput = {}, secondArg = undefine
     return {
       ok: true, ...base, remoteName: '', remoteUrl: '', hasRemote: false, noRemote: true,
       ahead: 0, behind: 0, hasUpdates: false, upToDate: true, updated: false,
-      version: cdp?.PLUGIN_VERSION || PKG_VERSION, message: 'Local Git repository (no remote configured)',
+      releaseUrl: '', version: cdp?.PLUGIN_VERSION || PKG_VERSION, message: 'Local Git repository (no remote configured)',
     };
   }
-  if (action === 'status') {
+  if (!gitState.comparisonAvailable) {
     return {
       ok: true, ...base, remoteName: gitState.remoteName, remoteUrl: gitState.remoteUrl,
-      hasRemote: true, noRemote: false, ahead: gitState.ahead, behind: gitState.behind,
-      hasUpdates: gitState.behind > 0, upToDate: gitState.behind === 0, updated: false,
-      version: cdp?.PLUGIN_VERSION || PKG_VERSION,
-      message: gitState.behind > 0 ? `${gitState.behind} commit(s) available from ${gitState.remoteName}` : 'Already up to date',
+      hasRemote: true, noRemote: false, comparisonAvailable: false,
+      ahead: null, behind: null, hasUpdates: false, upToDate: false, updated: false,
+      reason: 'local_comparison_unavailable',
+      releaseUrl: '', version: cdp?.PLUGIN_VERSION || PKG_VERSION,
+      message: 'Local tracking comparison unavailable in offline mode',
     };
   }
-  return executeGitPullHotReload(upd, gitState, 'pull');
+  return {
+    ok: true, ...base, remoteName: gitState.remoteName, remoteUrl: gitState.remoteUrl,
+    hasRemote: true, noRemote: false, comparisonAvailable: true,
+    ahead: gitState.ahead, behind: gitState.behind,
+    hasUpdates: gitState.behind > 0, upToDate: gitState.behind === 0, updated: false,
+    releaseUrl: '', version: cdp?.PLUGIN_VERSION || PKG_VERSION,
+    message: gitState.behind > 0 ? `${gitState.behind} commit(s) available from ${gitState.remoteName}` : 'Already up to date',
+  };
 }

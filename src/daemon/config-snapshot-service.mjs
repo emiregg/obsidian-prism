@@ -2,12 +2,16 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import {
   assertNotSymlinkSync,
   hasSymlinkSegment,
   isPathWithinRoot,
   writeFileAtomicSync,
 } from './fs-atomic.mjs';
+
+const require = createRequire(import.meta.url);
+const { DAEMON_ONLY_CONFIG_KEYS, isDaemonOnlyConfigKey } = require('../config/schema.cjs');
 
 export const SNAPSHOT_MAX_COUNT = 5;
 export const SNAPSHOT_MAX_BYTES = 20 * 1024;
@@ -69,7 +73,7 @@ export function sanitizeSnapshotData(value, depth = 0) {
   }
   const out = {};
   for (const [k, v] of Object.entries(value)) {
-    if (FORBIDDEN_KEYS.has(k) || SENSITIVE_KEY_RE.test(k)) continue;
+    if (FORBIDDEN_KEYS.has(k) || SENSITIVE_KEY_RE.test(k) || (depth === 0 && isDaemonOnlyConfigKey(k))) continue;
     if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue;
     out[k] = sanitizeSnapshotData(v, depth + 1);
   }
@@ -273,13 +277,31 @@ export function diffSnapshot(baseDir, id, currentCfg = null) {
   };
 }
 
-/** 原子恢复指定快照到 <baseDir>/config.json。 */
+function readLiveConfigForPolicyPreserveSync(cfgPath) {
+  const st = assertNotSymlinkSync(cfgPath, 'config.json');
+  if (!st) return null;
+  if (!st.isFile()) throw new Error(`config.json is not a regular file: ${cfgPath}`);
+  const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8').replace(/^\uFEFF/, ''));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Existing config.json is invalid JSON object: ${cfgPath}`);
+  }
+  return parsed;
+}
+
+/** 原子恢复指定快照到 <baseDir>/config.json（保留磁盘上守护进程拥有的只读策略键）。 */
 export function restoreSnapshot(baseDir, id) {
   const root = resolveBaseDir(baseDir);
   const snap = readSingleSnapshot(root, id);
   const restored = sanitizeSnapshotData(snap.config);
   const cfgPath = path.join(root, 'config.json');
   assertNotSymlinkSync(cfgPath, 'config.json');
+  const liveCfg = readLiveConfigForPolicyPreserveSync(cfgPath);
+  for (const key of DAEMON_ONLY_CONFIG_KEYS) {
+    delete restored[key];
+    if (liveCfg && Object.prototype.hasOwnProperty.call(liveCfg, key)) {
+      restored[key] = Array.isArray(liveCfg[key]) ? [...liveCfg[key]] : liveCfg[key];
+    }
+  }
   writeFileAtomicSync(cfgPath, JSON.stringify(restored, null, 2) + '\n', { mode: 0o600 });
   return {
     ok: true,

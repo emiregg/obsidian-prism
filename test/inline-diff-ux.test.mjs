@@ -564,7 +564,7 @@ test('Inline Diff UX 4: 300Hz anti-degradation redline (no win-blur/scroll backd
   // Channel 6 compiled budget <= 57,344 B & source file <= 69,394 B ratchet
   const srcBytes = fs.statSync(path.join(ROOT, 'vendor/inline-diff/inline-diff-client.js')).size;
   assert.ok(srcBytes <= 69394, `inline-diff-client.js ${srcBytes} B exceeds Law 2 ratchet 69,394 B`);
-  const report = cdp.getChannelBudgetReport(cdp.DEFAULT_CONFIG, { noDiskCache: true });
+  const report = cdp.getChannelBudgetReport({ ...cdp.DEFAULT_CONFIG, inlineDiff: 'on' }, { noDiskCache: true });
   const ch6 = report.channels.find((c) => c.id === 'inlineDiff');
   assert.ok(ch6 && ch6.bytes > 0 && ch6.bytes <= 57344, `Channel 6 inlineDiff ${ch6?.bytes} B exceeds 57,344 B budget`);
 });
@@ -686,8 +686,8 @@ test('inline-diff file chip reserves 4px right padding and border-box to prevent
 
 test('Inline Diff Ch6 binary toggle: 0 B when off, liveCfg skip guard, configRefresh teardown, and C#/Swift parity', () => {
   // 1) shouldEnableInlineDiff & 0 B compilation when disabled
-  assert.equal(cdp.DEFAULT_CONFIG.inlineDiff, 'on');
-  assert.equal(cdp.shouldEnableInlineDiff(cdp.DEFAULT_CONFIG), true);
+  assert.equal(cdp.DEFAULT_CONFIG.inlineDiff, 'off');
+  assert.equal(cdp.shouldEnableInlineDiff(cdp.DEFAULT_CONFIG), false);
   assert.equal(cdp.shouldEnableInlineDiff({ inlineDiff: 'on' }), true);
   assert.equal(cdp.shouldEnableInlineDiff({ inlineDiff: true }), true);
   assert.equal(cdp.shouldEnableInlineDiff({ inlineDiff: 'off' }), false);

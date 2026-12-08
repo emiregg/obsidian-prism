@@ -304,7 +304,7 @@ test('Wave3 P1-6b & P2-7a: Channel 2~5 share .bundle-cache.json, detect same-len
       { cachePath, deferCacheWrite: true }
     );
     const inlineDiffCold = cdpCold.buildInlineDiffInjectExpression(
-      cdpCold.DEFAULT_CONFIG,
+      { ...cdpCold.DEFAULT_CONFIG, inlineDiff: 'on' },
       { cachePath, deferCacheWrite: true }
     );
     const periodicPickerCold = cdpCold.buildPeriodicPickerExpression(
@@ -384,7 +384,7 @@ test('Wave3 P1-6b & P2-7a: Channel 2~5 share .bundle-cache.json, detect same-len
       sidebarHit = cdpHit.buildSidebarStudioExpression({ binding: '__agPrismSidebarCall' }, null, { cachePath });
       hostI18nHit = cdpHit.buildHostI18nExpression({ ...cdpHit.DEFAULT_CONFIG, hostLocalization: 'on' }, null, { cachePath });
       thoughtHit = cdpHit.buildThoughtExpression({ ...cdpHit.DEFAULT_CONFIG, thoughtTranslate: 'ai' }, { cachePath });
-      inlineDiffHit = cdpHit.buildInlineDiffInjectExpression(cdpHit.DEFAULT_CONFIG, { cachePath });
+      inlineDiffHit = cdpHit.buildInlineDiffInjectExpression({ ...cdpHit.DEFAULT_CONFIG, inlineDiff: 'on' }, { cachePath });
       periodicPickerHit = cdpHit.buildPeriodicPickerExpression({ ...cdpHit.DEFAULT_CONFIG, periodicModelPicker: 'keyboard3d' }, { cachePath, dlcDir });
       settingsHit = cdpHit.buildSettingsChannelExpression(null, { cachePath });
       mascotHit = cdpHit.buildMascotChannelExpression({ ...cdpHit.DEFAULT_CONFIG, mascot: 'crab' }, { cachePath });
@@ -781,10 +781,30 @@ test('Wave3 P1-6a & P2-7b: async OS proxy probe deduplicates concurrent calls wi
   const tmpDir = mkTempDir('prism-w3-translator-');
   const origReadFileSync = fs.readFileSync;
   const origPromiseReadFile = fs.promises.readFile;
+  const prevAllowRemote = process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+  delete process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
   try {
+    // 0) Default strict-offline mode performs strictly 0 OS proxy probes
+    let offlineProbeCalls = 0;
+    const offlineSync = detectOsSystemProxy({
+      platform: 'win32',
+      execFileSyncFn: () => { offlineProbeCalls += 1; return ''; },
+    });
+    const offlineAsync = await detectOsSystemProxyAsync({
+      platform: 'win32',
+      execFileFn: () => { offlineProbeCalls += 1; },
+    });
+    assert.equal(offlineSync.enabled, false);
+    assert.equal(offlineAsync, null);
+    assert.equal(offlineProbeCalls, 0, 'Strict offline mode must not probe OS proxy');
+
+    // Opt-in remote outbound mode to exercise OS proxy probe dedup & 30s TTL
+    process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = '1';
+
     // 1) Sync detectOsSystemProxy export remains intact
     const syncParsed = detectOsSystemProxy({
       platform: 'win32',
+      allowRemoteOutbound: true,
       execFileSyncFn: () =>
         '    ProxyEnable    REG_DWORD    0x1\r\n    ProxyServer    REG_SZ    127.0.0.1:7890\r\n',
     });
@@ -803,7 +823,7 @@ test('Wave3 P1-6a & P2-7b: async OS proxy probe deduplicates concurrent calls wi
       }, 150);
     };
 
-    const directAsync = await detectOsSystemProxyAsync({ platform: 'win32', execFileFn: delayedWinReg });
+    const directAsync = await detectOsSystemProxyAsync({ platform: 'win32', allowRemoteOutbound: true, execFileFn: delayedWinReg });
     assert.equal(directAsync.enabled, true);
     assert.equal(directAsync.https?.port, 7891);
     assert.equal(asyncExecCalls, 1);
@@ -911,6 +931,8 @@ test('Wave3 P1-6a & P2-7b: async OS proxy probe deduplicates concurrent calls wi
     svc.dispose();
     svcCache.dispose();
   } finally {
+    if (prevAllowRemote === undefined) delete process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+    else process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = prevAllowRemote;
     fs.readFileSync = origReadFileSync;
     fs.promises.readFile = origPromiseReadFile;
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -1305,12 +1327,15 @@ test('SetFix #5/#6/#7b/#7d: legacy alias normalization, thoughtView off removal,
       blockedUnc: false,
     });
 
-    // Warm stable cache first
+    // Offline fork: update checks return offline/disabled status with zero external fetch calls while preserving explicit channel override
     const stableCheck = await daemon.executeRepoAction({ action: 'check-update' });
+    assert.equal(stableCheck.ok, true);
+    assert.equal(stableCheck.offline, true);
+    assert.equal(stableCheck.disabled, true);
     assert.equal(stableCheck.channel, 'stable');
     assert.equal(stableCheck.hasUpdate, false);
 
-    // Simulate 40ms race: config.json is STILL 'stable' on disk, but UI invokes update-status with { version, channel: 'beta' }
+    // Explicit channel overrides config.json without external network calls
     assert.equal(cdp.readConfig().updateChannel, 'stable');
     const raceBeta = await daemon.executeRepoAction({
       action: 'update-status',
@@ -1318,11 +1343,13 @@ test('SetFix #5/#6/#7b/#7d: legacy alias normalization, thoughtView off removal,
       channel: 'beta',
     });
     assert.equal(raceBeta.ok, true);
+    assert.equal(raceBeta.offline, true);
+    assert.equal(raceBeta.disabled, true);
     assert.equal(raceBeta.channel, 'beta', 'Explicit channel must immediately override stale config.json');
     assert.equal(raceBeta.updateChannel, 'beta');
-    assert.equal(raceBeta.hasUpdate, true);
-    assert.equal(raceBeta.latestVersion, '1.0.7-beta.1');
-    assert.equal(raceBeta.isPrerelease, true);
+    assert.equal(raceBeta.hasUpdate, false);
+    assert.equal(raceBeta.latestVersion, raceBeta.currentVersion);
+    assert.equal(raceBeta.isPrerelease, false);
     assert.equal(raceBeta.checking, false);
     assert.equal(updSvc.channel, 'beta');
 
@@ -1336,15 +1363,16 @@ test('SetFix #5/#6/#7b/#7d: legacy alias normalization, thoughtView off removal,
       version: { version: '1.0.6', channel: 'beta' },
     });
     assert.equal(nestedObjBeta.channel, 'beta');
-    assert.equal(nestedObjBeta.latestVersion, '1.0.7-beta.1');
+    assert.equal(nestedObjBeta.offline, true);
 
     const legacyStrStatus = await daemon.executeRepoAction('update-status', '1.0.6');
     assert.equal(legacyStrStatus.ok, true);
     assert.equal(legacyStrStatus.channel, 'stable', 'Legacy string version falls back to config.json channel');
 
-    // REPO_BINDING forwards top-level & input channel/version cleanly
+    // REPO_BINDING forwards top-level & input channel/version cleanly on verified host window
     const bindingReplies = [];
     const fakeRepoEntry = {
+      sidebarHostVerified: true,
       session: {
         send: async (method, params) => {
           if (method === 'Runtime.evaluate') bindingReplies.push(params.expression);
@@ -1360,9 +1388,9 @@ test('SetFix #5/#6/#7b/#7d: legacy alias normalization, thoughtView off removal,
     });
     assert.equal(bindingReplies.length, 1);
     assert.ok(bindingReplies[0].includes('"channel":"beta"'));
-    assert.ok(bindingReplies[0].includes('"latestVersion":"1.0.7-beta.1"'));
+    assert.ok(bindingReplies[0].includes('"offline":true'));
 
-    // Short timeout fallback prevents blocking UI while still returning target channel + checking=true
+    // Offline update-status returns promptly with zero external fetch invocations
     fetchDelayByChannel = { stable: 220, beta: 180 };
     const t0 = Date.now();
     const timedOutStable = await daemon.executeRepoAction({
@@ -1372,24 +1400,11 @@ test('SetFix #5/#6/#7b/#7d: legacy alias normalization, thoughtView off removal,
       waitTimeoutMs: 35,
     });
     const elapsedMs = Date.now() - t0;
-    assert.ok(elapsedMs < 150, `Timeout fallback must return promptly without blocking UI (took ${elapsedMs}ms)`);
+    assert.ok(elapsedMs < 150, `Offline update-status must return promptly (took ${elapsedMs}ms)`);
     assert.equal(timedOutStable.channel, 'stable');
     assert.equal(timedOutStable.updateChannel, 'stable');
-    assert.equal(timedOutStable.checking, true);
-
-    // Concurrent switch back to beta while slow stable check is still in flight must NOT reuse stable promise or let slow stable overwrite beta cache
-    fetchDelayByChannel = { stable: 220, beta: 15 };
-    const fastBetaDuringSlowStable = await daemon.executeRepoAction({
-      action: 'update-status',
-      version: '1.0.6',
-      channel: 'beta',
-      waitTimeoutMs: 1000,
-    });
-    assert.equal(fastBetaDuringSlowStable.channel, 'beta');
-    assert.equal(fastBetaDuringSlowStable.latestVersion, '1.0.7-beta.1');
-    assert.equal(fastBetaDuringSlowStable.checking, false);
-    await new Promise((r) => setTimeout(r, 260));
-    assert.equal(daemon._lastUpdateState?.channel, 'beta', 'Late slow stable check must never overwrite newer beta state');
+    assert.equal(timedOutStable.checking, false);
+    assert.equal(fetchLog.length, 0, 'Offline update-status/check-update must make 0 external fetches');
 
     // 4) #7d: inject.js broadcastFastConfigRefresh does ZERO omni/sidebar compilation or evaluation when disabled
     delete require.cache[require.resolve(injectPath)];

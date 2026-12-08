@@ -6,6 +6,8 @@ import http from 'node:http';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { isBlockedPrivatePathSync } from '../../src/security/path-guard.mjs';
+import { isStrictLoopbackOnly } from '../../src/security/net-guard.mjs';
 
 function readPackageVersion(fallback = '1.0.9-beta.9') {
   try {
@@ -24,20 +26,22 @@ const DEFAULT_HEAD_BYTES = 262144;
 const MAX_SANDBOX_MOUNTS = 64;
 const DEFAULT_SANDBOX_TTL_MS = 30 * 60 * 1000;
 
-const VIEWER_CSP = [
+const VIEWER_CSP_BASE = [
   "default-src 'self' blob: data:",
   "script-src 'unsafe-inline' 'self' blob:",
   "style-src 'unsafe-inline' 'self'",
-  "img-src 'self' data: blob: http: https:",
   "media-src 'self' data: blob:",
   "font-src 'self' data: blob:",
   "connect-src 'self'",
   "frame-src 'self' blob: data:",
   "object-src 'none'",
   "base-uri 'none'",
-].join('; ');
+];
+const VIEWER_CSP_OFFLINE = [...VIEWER_CSP_BASE, "img-src 'self' data: blob:"].join('; ');
+const VIEWER_CSP = [...VIEWER_CSP_BASE, "img-src 'self' data: blob: http: https:"].join('; ');
 
-export const SANDBOX_HTML_CSP = "sandbox allow-scripts; connect-src 'none'; form-action 'none'; navigate-to 'none'";
+export const SANDBOX_HTML_CSP = "sandbox; default-src 'none'; script-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; navigate-to 'none'";
+const SANDBOX_HTML_CSP_REMOTE = "sandbox allow-scripts; connect-src 'none'; form-action 'none'; navigate-to 'none'";
 const SUPPORTED_VIEWER_LANGS = Object.freeze(['zh-CN', 'zh-TW', 'en', 'ja', 'ko', 'es', 'fr', 'de', 'tr']);
 function normalizeViewerLang(raw) {
   const s = String(raw || '').trim();
@@ -147,37 +151,6 @@ const BLOCKED_EXTERNAL_EXEC_EXTS = new Set([
   '.library-ms', '.app', '.command', '.terminal', '.chm', '.iso', '.img', '.vhd', '.vhdx', '.inf',
 ]);
 
-const SENSITIVE_BASENAMES = new Set([
-  'keys.txt',
-  'secrets.json',
-  '.npmrc',
-  '.pypirc',
-  '.git-credentials',
-  '.netrc',
-  '.envrc',
-  '.pgpass',
-  '.bash_history',
-  'consolehost_history.txt',
-  'hosts.yml',
-  'logins.json',
-  'key4.db',
-  'obsidian-prism-sidebar.json',
-  'credentials.json',
-  'kubeconfig',
-  'cookies',
-  'cookies-journal',
-  'login data',
-  'login data-journal',
-  'local state',
-  'web data',
-]);
-
-const SENSITIVE_EXTS = new Set([
-  '.pem', '.key', '.pfx', '.p12', '.kdbx', '.jks', '.keystore', '.ppk', '.ovpn',
-]);
-
-const SENSITIVE_DIR_SEGMENTS = new Set(['.ssh', '.aws', '.gnupg', '.kube']);
-
 // 拦截远程 Windows UNC / SMB 路径（防 NetNTLMv2 哈希泄露，仅放行本地盘符或 WSL 回路）
 export function isBlockedUncPath(rawInput) {
   if (!rawInput || typeof rawInput !== 'string') return false;
@@ -233,24 +206,9 @@ export function isBlockedUncPath(rawInput) {
   return false;
 }
 
-// 敏感凭据文件统一黑名单校验
-export function isSensitiveFilePath(filePath) {
+export function isSensitiveFilePath(filePath, opts) {
   if (!filePath || typeof filePath !== 'string') return false;
-  const normalized = filePath.replace(/\\/g, '/').replace(/\/+$/, '');
-  const base = path.posix.basename(normalized).toLowerCase();
-  if (!base) return false;
-  if (base === '.env' || base.startsWith('.env.')) return true;
-  if (/^obsidian-prism-thought.*\.json(?:\.tmp)?$/i.test(base)) return true;
-  if (SENSITIVE_BASENAMES.has(base)) return true;
-  const ext = path.posix.extname(base);
-  if (ext && SENSITIVE_EXTS.has(ext)) return true;
-  if (/^id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pem|\.key)?$/.test(base)) return true;
-  const segs = normalized.toLowerCase().split('/');
-  for (let i = 0; i < segs.length; i++) {
-    if (SENSITIVE_DIR_SEGMENTS.has(segs[i])) return true;
-    if (segs[i] === 'thought-translator' && base.endsWith('.json')) return true;
-  }
-  return false;
+  return isBlockedPrivatePathSync(filePath, opts).blocked;
 }
 
 export function detectPreviewKind(filePath, mime = '') {
@@ -413,13 +371,14 @@ function trimIncompleteUtf8Tail(buf) {
   return len;
 }
 
-async function resolveSafeFileRealPath(absPath, { allowDir = false } = {}) {
+async function resolveSafeFileRealPath(absPath, { allowDir = false, configPath = '' } = {}) {
   if (!absPath || isBlockedUncPath(absPath)) {
     const err = new Error('Blocked unsafe or remote UNC path');
     err.statusCode = 403;
     throw err;
   }
-  if (isSensitiveFilePath(absPath)) {
+  const pathOpts = configPath ? { configPath } : undefined;
+  if (isSensitiveFilePath(absPath, pathOpts)) {
     const err = new Error('Access to sensitive file blocked');
     err.statusCode = 403;
     throw err;
@@ -433,7 +392,7 @@ async function resolveSafeFileRealPath(absPath, { allowDir = false } = {}) {
     err.statusCode = 404;
     throw err;
   }
-  if (isBlockedUncPath(realTarget) || isSensitiveFilePath(realTarget)) {
+  if (isBlockedUncPath(realTarget) || isSensitiveFilePath(realTarget, pathOpts)) {
     const err = new Error('Access to sensitive target blocked');
     err.statusCode = 403;
     throw err;
@@ -447,8 +406,8 @@ async function resolveSafeFileRealPath(absPath, { allowDir = false } = {}) {
   return { realTarget, stat: st };
 }
 
-async function readSafeFileSlice(absPath, offset = 0, maxBytes = DEFAULT_HEAD_BYTES) {
-  const { realTarget, stat: st } = await resolveSafeFileRealPath(absPath, { allowDir: false });
+async function readSafeFileSlice(absPath, offset = 0, maxBytes = DEFAULT_HEAD_BYTES, { configPath = '' } = {}) {
+  const { realTarget, stat: st } = await resolveSafeFileRealPath(absPath, { allowDir: false, configPath });
   const rawOff = Math.floor(Number(offset) || 0);
   const safeOffset = rawOff > 0 ? (rawOff < st.size ? rawOff : st.size) : 0;
   const rawMax = Math.floor(Number(maxBytes) || DEFAULT_HEAD_BYTES);
@@ -568,6 +527,7 @@ export class OmniServer {
         : DEFAULT_SANDBOX_TTL_MS;
     this.version = options.version || OMNI_VERSION;
     this.execHooks = options.execHooks || null;
+    this.configPath = typeof options.configPath === 'string' ? options.configPath : '';
     this.customWorkbenchRenderer = options.renderWorkbenchHtml || null;
     this.server = null;
     this.port = 0;
@@ -766,7 +726,7 @@ export class OmniServer {
     let realTarget;
     let st;
     try {
-      const resolved = await resolveSafeFileRealPath(absPath, { allowDir: false });
+      const resolved = await resolveSafeFileRealPath(absPath, { allowDir: false, configPath: this.configPath });
       realTarget = resolved.realTarget;
       st = resolved.stat;
     } catch (err) {
@@ -787,7 +747,7 @@ export class OmniServer {
     };
     if (isSandbox && (ext === '.html' || ext === '.htm')) {
       delete baseHeaders['X-Content-Type-Options'];
-      baseHeaders['Content-Security-Policy'] = SANDBOX_HTML_CSP;
+      baseHeaders['Content-Security-Policy'] = isStrictLoopbackOnly() ? SANDBOX_HTML_CSP : SANDBOX_HTML_CSP_REMOTE;
     } else if (ext === '.html' || ext === '.htm' || ext === '.xhtml' || ext === '.svg') {
       baseHeaders['Content-Security-Policy'] = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
     }
@@ -928,7 +888,8 @@ export class OmniServer {
         if (!relToRoot || relToRoot.startsWith('..') || path.isAbsolute(relToRoot)) {
           return this._sendJson(res, 403, { ok: false, error: 'Sandbox path traversal blocked' });
         }
-        if (isSensitiveFilePath(candidate)) {
+        const pathOpts = this.configPath ? { configPath: this.configPath } : undefined;
+        if (isSensitiveFilePath(candidate, pathOpts)) {
           return this._sendJson(res, 403, { ok: false, error: 'Access to sensitive file blocked' });
         }
         let realTarget;
@@ -937,7 +898,7 @@ export class OmniServer {
         } catch {
           return this._sendJson(res, 404, { ok: false, error: 'Sandbox asset not found' });
         }
-        if (isSensitiveFilePath(realTarget)) {
+        if (isSensitiveFilePath(realTarget, pathOpts)) {
           return this._sendJson(res, 403, { ok: false, error: 'Access to sensitive file blocked' });
         }
         const realRel = path.relative(realRoot, realTarget);
@@ -973,7 +934,7 @@ export class OmniServer {
 
         let sliceRes;
         try {
-          sliceRes = await readSafeFileSlice(absPath, offset, headBytes);
+          sliceRes = await readSafeFileSlice(absPath, offset, headBytes, { configPath: this.configPath });
         } catch (err) {
           const code = err?.statusCode || (err?.code === 'ENOENT' ? 404 : 400);
           return this._sendJson(res, code, { ok: false, error: err?.message || 'Unable to read file metadata' });
@@ -1024,7 +985,7 @@ export class OmniServer {
 
         let realHtmlPath;
         try {
-          const resolved = await resolveSafeFileRealPath(absPath, { allowDir: false });
+          const resolved = await resolveSafeFileRealPath(absPath, { allowDir: false, configPath: this.configPath });
           realHtmlPath = resolved.realTarget;
         } catch (err) {
           const code = err?.statusCode || (err?.code === 'ENOENT' ? 404 : 400);
@@ -1058,7 +1019,7 @@ export class OmniServer {
         let realTargetPath = '';
         if (absPath) {
           try {
-            const resolved = await resolveSafeFileRealPath(absPath, { allowDir: false });
+            const resolved = await resolveSafeFileRealPath(absPath, { allowDir: false, configPath: this.configPath });
             realTargetPath = resolved.realTarget;
             st = resolved.stat;
           } catch (err) {
@@ -1150,7 +1111,7 @@ export class OmniServer {
           'Cache-Control': 'no-store',
           'Referrer-Policy': 'no-referrer',
           'X-Content-Type-Options': 'nosniff',
-          'Content-Security-Policy': VIEWER_CSP,
+          'Content-Security-Policy': isStrictLoopbackOnly() ? VIEWER_CSP_OFFLINE : VIEWER_CSP,
         });
         if (req.method === 'HEAD') res.end();
         else res.end(bodyBuf);
@@ -1177,59 +1138,33 @@ export class OmniServer {
 
     if (act === 'resolvePath') {
       const parsed = parseRawPathInput(rawParams.rawPath ?? rawParams.path ?? '', rawParams.workspaceHint || '');
-      if (parsed.blockedUnc) {
-        return {
-          ok: false,
-          blockedUnc: true,
-          error: 'Blocked remote UNC path',
-          exists: false,
-          path: '',
-          absPath: '',
-          relPath: '',
-          line: null,
-          endLine: null,
-          col: null,
-          lineStart: null,
-          lineEnd: null,
-          isDir: false,
-          size: 0,
-          ext: '',
-        };
-      }
-      if (!parsed.cleanPath) {
-        return {
-          ok: false,
-          exists: false,
-          path: '',
-          absPath: '',
-          relPath: '',
-          line: null,
-          endLine: null,
-          col: null,
-          lineStart: null,
-          lineEnd: null,
-          isDir: false,
-          size: 0,
-          ext: '',
-        };
-      }
-      let isSens = isSensitiveFilePath(parsed.cleanPath);
+      const empty = {
+        ok: false, exists: false, path: '', absPath: '', relPath: '', line: null, endLine: null,
+        col: null, lineStart: null, lineEnd: null, isDir: false, size: 0, ext: '',
+      };
+      if (parsed.blockedUnc) return { ...empty, blockedUnc: true, error: 'Blocked remote UNC path' };
+      if (!parsed.cleanPath) return empty;
+      const pathOpts = this.configPath ? { configPath: this.configPath } : undefined;
+      let isSens = isSensitiveFilePath(parsed.cleanPath, pathOpts);
       let st = null;
-      try {
-        st = await fs.promises.stat(parsed.cleanPath);
-        if (st && !isSens) {
-          const realP = await fs.promises.realpath(parsed.cleanPath).catch(() => '');
-          if (realP && (isSensitiveFilePath(realP) || isBlockedUncPath(realP))) {
-            isSens = true;
+      if (!isSens) {
+        try {
+          st = await fs.promises.stat(parsed.cleanPath);
+          if (st) {
+            const realP = await fs.promises.realpath(parsed.cleanPath).catch(() => '');
+            if (realP && (isSensitiveFilePath(realP, pathOpts) || isBlockedUncPath(realP))) {
+              isSens = true;
+              st = null;
+            }
           }
+        } catch {
+          st = null;
         }
-      } catch {
-        st = null;
       }
-      const exists = Boolean(st);
-      const isDir = Boolean(st && st.isDirectory());
-      const size = st && st.isFile() ? st.size : 0;
-      const ext = isDir ? '' : path.extname(parsed.cleanPath).toLowerCase();
+      const exists = !isSens && Boolean(st);
+      const isDir = !isSens && Boolean(st && st.isDirectory());
+      const size = !isSens && st && st.isFile() ? st.size : 0;
+      const ext = isSens || isDir ? '' : path.extname(parsed.cleanPath).toLowerCase();
       return {
         ok: true,
         exists,
@@ -1245,7 +1180,7 @@ export class OmniServer {
         isDir,
         size,
         ext,
-        previewKind: isDir ? 'directory' : detectPreviewKind(parsed.cleanPath),
+        previewKind: isSens ? 'text' : isDir ? 'directory' : detectPreviewKind(parsed.cleanPath),
         isSensitive: isSens,
       };
     }
@@ -1254,11 +1189,18 @@ export class OmniServer {
       const parsed = parseRawPathInput(rawParams.path ?? rawParams.rawPath ?? '', rawParams.workspaceHint || '');
       if (parsed.blockedUnc) return { ok: false, error: 'Blocked remote UNC path' };
       if (!parsed.cleanPath) return { ok: false, error: 'Invalid path' };
+      const pathOpts = this.configPath ? { configPath: this.configPath } : undefined;
+      if (isSensitiveFilePath(parsed.cleanPath, pathOpts)) {
+        return { ok: false, blocked: true, error: 'Blocked sensitive or vault path' };
+      }
       let realTarget;
       let st;
       try {
         realTarget = await fs.promises.realpath(parsed.cleanPath);
         if (isBlockedUncPath(realTarget)) return { ok: false, error: 'Blocked remote UNC target' };
+        if (isSensitiveFilePath(realTarget, pathOpts)) {
+          return { ok: false, blocked: true, error: 'Blocked sensitive or vault path' };
+        }
         st = await fs.promises.stat(realTarget);
       } catch {
         return { ok: false, error: 'Target path does not exist' };
@@ -1269,23 +1211,14 @@ export class OmniServer {
         await this.execHooks.revealInFolder(absPath, { isDir });
         return { ok: true, absPath, isDir };
       }
-      if (process.platform === 'win32') {
-        const winPath = realTarget.replace(/\//g, '\\');
-        const args = isDir ? [winPath] : [`/select,${winPath}`];
-        const child = spawn('explorer.exe', args, { detached: true, stdio: 'ignore', windowsHide: false });
-        child.on('error', () => {});
-        child.unref();
-      } else if (process.platform === 'darwin') {
-        const args = isDir ? [realTarget] : ['-R', realTarget];
-        const child = spawn('open', args, { detached: true, stdio: 'ignore' });
-        child.on('error', () => {});
-        child.unref();
-      } else {
-        const targetDir = isDir ? realTarget : path.dirname(realTarget);
-        const child = spawn('xdg-open', [targetDir], { detached: true, stdio: 'ignore' });
-        child.on('error', () => {});
-        child.unref();
-      }
+      const detached = { detached: true, stdio: 'ignore' };
+      const child = process.platform === 'win32'
+        ? spawn('explorer.exe', isDir ? [realTarget.replace(/\//g, '\\')] : [`/select,${realTarget.replace(/\//g, '\\')}`], { ...detached, windowsHide: false })
+        : process.platform === 'darwin'
+          ? spawn('open', isDir ? ['--', realTarget] : ['-R', '--', realTarget], detached)
+          : spawn('xdg-open', [isDir ? realTarget : path.dirname(realTarget)], detached);
+      child.on('error', () => {});
+      child.unref();
       return { ok: true, absPath, isDir };
     }
 
@@ -1332,7 +1265,8 @@ export class OmniServer {
       const parsed = parseRawPathInput(rawTarget, rawParams.workspaceHint || '');
       if (parsed.blockedUnc) return { ok: false, blocked: true, error: 'Blocked remote UNC path' };
       if (!parsed.cleanPath) return { ok: false, error: 'Invalid file path' };
-      if (isSensitiveFilePath(parsed.cleanPath)) {
+      const pathOpts = this.configPath ? { configPath: this.configPath } : undefined;
+      if (isSensitiveFilePath(parsed.cleanPath, pathOpts)) {
         return { ok: false, blocked: true, error: 'Blocked sensitive file' };
       }
       const lexExt = path.extname(parsed.cleanPath).toLowerCase();
@@ -1342,7 +1276,7 @@ export class OmniServer {
       let realTarget;
       let st;
       try {
-        const resolved = await resolveSafeFileRealPath(parsed.cleanPath, { allowDir: true });
+        const resolved = await resolveSafeFileRealPath(parsed.cleanPath, { allowDir: true, configPath: this.configPath });
         realTarget = resolved.realTarget;
         st = resolved.stat;
       } catch (err) {
@@ -1359,20 +1293,14 @@ export class OmniServer {
         await this.execHooks.openExternal(realTarget, { kind: 'file' });
         return { ok: true, target: realTarget, kind: 'file' };
       }
-      if (process.platform === 'win32') {
-        const winPath = realTarget.replace(/\//g, '\\');
-        const child = spawn('explorer.exe', [winPath], { detached: true, stdio: 'ignore', windowsHide: false });
-        child.on('error', () => {});
-        child.unref();
-      } else if (process.platform === 'darwin') {
-        const child = spawn('open', [realTarget], { detached: true, stdio: 'ignore' });
-        child.on('error', () => {});
-        child.unref();
-      } else {
-        const child = spawn('xdg-open', [realTarget], { detached: true, stdio: 'ignore' });
-        child.on('error', () => {});
-        child.unref();
-      }
+      const detached = { detached: true, stdio: 'ignore' };
+      const child = process.platform === 'win32'
+        ? spawn('explorer.exe', [realTarget.replace(/\//g, '\\')], { ...detached, windowsHide: false })
+        : process.platform === 'darwin'
+          ? spawn('open', ['--', realTarget], detached)
+          : spawn('xdg-open', [realTarget], detached);
+      child.on('error', () => {});
+      child.unref();
       return { ok: true, target: realTarget, kind: 'file' };
     }
 
@@ -1381,7 +1309,7 @@ export class OmniServer {
       if (parsed.blockedUnc) return { ok: false, status: 403, error: 'Blocked remote UNC path' };
       if (!parsed.cleanPath) return { ok: false, error: 'Missing path' };
       try {
-        const res = await readSafeFileSlice(parsed.cleanPath, rawParams.offset || 0, rawParams.maxBytes || DEFAULT_HEAD_BYTES);
+        const res = await readSafeFileSlice(parsed.cleanPath, rawParams.offset || 0, rawParams.maxBytes || DEFAULT_HEAD_BYTES, { configPath: this.configPath });
         const text = res.buffer.toString('utf8');
         return {
           ok: true,

@@ -146,7 +146,7 @@ export class UpdateStorageSubsystem {
     addonsDir = null,
     updateCheckInitialDelayMs = 45000,
     updateCheckIntervalMs = 6 * 60 * 60 * 1000,
-    enableAutoUpdateTimer = true,
+    enableAutoUpdateTimer = false,
     storageGuardStatePath = null,
     storageGuardInitialDelayMs = 35000,
     storageGuardIntervalMs = 300000,
@@ -201,7 +201,7 @@ export class UpdateStorageSubsystem {
     this._archiveScheduledAt = 0;
     this._isUninstalling = false;
 
-    this._enableAutoUpdateTimer = enableAutoUpdateTimer !== false;
+    this._enableAutoUpdateTimer = false;
     const initDelayNum = Number(updateCheckInitialDelayMs);
     this._updateCheckInitialDelayMs = Number.isFinite(initDelayNum) ? Math.max(0, initDelayNum) : 45000;
     const intervalNum = Number(updateCheckIntervalMs);
@@ -597,23 +597,6 @@ export class UpdateStorageSubsystem {
   }
 
   startTimers() {
-    if (this._enableAutoUpdateTimer) {
-      this._updateInitialTimer = setTimeout(() => {
-        this._updateInitialTimer = null;
-        if (this.isRunning() && this.getAutoUpdateSetting() === 'on') {
-          void this.runUpdateCheck({ force: false, manual: false, allowAutoApply: true }).catch(() => {});
-        }
-      }, this._updateCheckInitialDelayMs);
-      this._updateInitialTimer?.unref?.();
-
-      this._updateIntervalTimer = setInterval(() => {
-        if (this.isRunning() && this.getAutoUpdateSetting() === 'on') {
-          void this.runUpdateCheck({ force: false, manual: false, allowAutoApply: true }).catch(() => {});
-        }
-      }, this._updateCheckIntervalMs);
-      this._updateIntervalTimer?.unref?.();
-    }
-
     if (this._enableStorageGuardTimer) {
       this._storageGuardInitialTimer = setTimeout(() => {
         this._storageGuardInitialTimer = null;

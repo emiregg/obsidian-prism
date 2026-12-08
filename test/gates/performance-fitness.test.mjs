@@ -1029,7 +1029,7 @@ test('Performance Fitness 8 (R2 Permanent Redlines): V8 .prop IC lock, 0 preserv
   assert.ok(ch1Expr.includes('.addEventListener(') && ch1Expr.includes('.querySelector('), 'Ch1 hot DOM modules must preserve native .prop V8 IC');
   const omniExpr = cdp.buildOmniClientExpression(null, null, { noDiskCache: true });
   assert.ok(omniExpr.includes('.addEventListener('), 'Core delayed channel omni must preserve native .prop V8 IC');
-  const diffExpr = cdp.buildInlineDiffInjectExpression(cdp.DEFAULT_CONFIG, { noDiskCache: true });
+  const diffExpr = cdp.buildInlineDiffInjectExpression({ ...cdp.DEFAULT_CONFIG, inlineDiff: 'on' }, { noDiskCache: true });
   assert.ok(diffExpr.includes('.addEventListener('), 'Core delayed channel inlineDiff must preserve native .prop V8 IC');
 
   // 8b) 全仓 0 处 preserveDrawingBuffer: true，且所有运行期 WebGL2 上下文显式声明 preserveDrawingBuffer: false

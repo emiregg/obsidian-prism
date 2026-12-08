@@ -20,9 +20,27 @@ import {
   readNetworkProxyForFetchAsync,
   resolveNetworkProxyPaths,
 } from '../../src/daemon/network-proxy-store.mjs';
+import {
+  isExplicitLoopbackHost,
+  isStrictLoopbackOnly,
+  resolveVerifiedLoopbackAddresses,
+} from '../../src/security/net-guard.mjs';
 
 export const SYSTEM_PROXY_CACHE_TTL_MS = 30_000;
 const OS_PROXY_EXEC_TIMEOUT_MS = 1_500;
+const CROSS_ORIGIN_STRIP_HEADERS = Object.freeze([
+  'authorization', 'proxy-authorization', 'cookie', 'x-api-key', 'x-goog-api-key', 'host',
+]);
+const BODY_STRIP_HEADERS = Object.freeze([
+  'content-length', 'content-type', 'content-encoding', 'content-language', 'content-location', 'transfer-encoding',
+]);
+
+function stripHeadersForRedirect(rawHeaders, namesToStrip) {
+  if (!rawHeaders) return undefined;
+  const next = new Headers(rawHeaders);
+  for (const name of namesToStrip) next.delete(name);
+  return next;
+}
 
 export {
   DEFAULT_MAX_RESPONSE_BYTES,
@@ -112,6 +130,7 @@ export function parseMacScutilProxyOutput(stdout) {
 }
 
 export async function detectOsSystemProxyAsync(opts = {}) {
+  if (isStrictLoopbackOnly(opts)) return null;
   const platform = opts.platform || process.platform;
   const empty = { enabled: false, http: null, https: null, socks: null, bypass: [] };
   const timeoutMs = Math.max(100, Number(opts.timeoutMs) || OS_PROXY_EXEC_TIMEOUT_MS);
@@ -176,7 +195,8 @@ export function createProxyFetch(options = {}) {
   const platform = options.platform || process.platform;
   const execFileFn = typeof options.execFileFn === 'function' ? options.execFileFn : null;
   const execFileAsyncFn = typeof options.execFileAsyncFn === 'function' ? options.execFileAsyncFn : null;
-  const directFetchFn = options.directFetchFn !== undefined ? options.directFetchFn : globalThis.fetch;
+  const hasCustomDirectFetch = options.directFetchFn !== undefined;
+  const directFetchFn = hasCustomDirectFetch ? options.directFetchFn : globalThis.fetch;
   const config = options.config || null;
   const getConfig = typeof options.getConfig === 'function' ? options.getConfig : null;
   const { proxyFile, thoughtFile } = resolveNetworkProxyPaths({
@@ -189,7 +209,13 @@ export function createProxyFetch(options = {}) {
   const nowFn = typeof options.nowFn === 'function' ? options.nowFn : Date.now;
   const cacheTtlMs = Math.max(0, Number(options.proxyCacheTtlMs ?? SYSTEM_PROXY_CACHE_TTL_MS));
   const osProxyLoader = createTtlCachedLoader(cacheTtlMs, nowFn, () =>
-    detectOsSystemProxyAsync({ platform, execFileFn, execFileAsyncFn, timeoutMs: options.osProxyTimeoutMs }));
+    detectOsSystemProxyAsync({
+      platform,
+      execFileFn,
+      execFileAsyncFn,
+      timeoutMs: options.osProxyTimeoutMs,
+      allowRemoteOutbound: options.allowRemoteOutbound,
+    }));
   const diskConfigLoader = createTtlCachedLoader(cacheTtlMs, nowFn, () =>
     readNetworkProxyForFetchAsync({
       proxyConfigFile: options.proxyConfigFile,
@@ -208,6 +234,7 @@ export function createProxyFetch(options = {}) {
   };
 
   const resolveProxyForUrl = async (targetUrl, signal) => {
+    if (isStrictLoopbackOnly(options)) return null;
     syncEpoch();
     let parsed;
     try { parsed = targetUrl instanceof URL ? targetUrl : new URL(String(targetUrl || '')); } catch { return null; }
@@ -235,9 +262,98 @@ export function createProxyFetch(options = {}) {
     return isHttps ? osCfg.https || osCfg.http || osCfg.socks || null : osCfg.http || osCfg.https || osCfg.socks || null;
   };
 
+  const assertLoopbackUrl = (rawUrl, baseUrl) => {
+    let parsed;
+    try {
+      parsed = rawUrl instanceof URL ? rawUrl : (baseUrl ? new URL(String(rawUrl || ''), baseUrl) : new URL(String(rawUrl || '')));
+    } catch {
+      throw new Error('offline_loopback_only');
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('offline_loopback_only');
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (!isExplicitLoopbackHost(host)) throw new Error('offline_loopback_only');
+    return parsed;
+  };
+
+  const dispatchStrictLoopbackHop = async (parsedTarget, hopInit) => {
+    if (hasCustomDirectFetch) {
+      if (typeof directFetchFn !== 'function') throw new Error('fetch_unavailable');
+      return directFetchFn(parsedTarget.href, hopInit);
+    }
+    const addrs = await resolveVerifiedLoopbackAddresses(parsedTarget.hostname, { dnsLookup: options.dnsLookup });
+    let lastErr = null;
+    for (let i = 0; i < addrs.length; i += 1) {
+      try {
+        return await fetchPinnedDirect(parsedTarget.href, hopInit, addrs[i], options);
+      } catch (err) {
+        lastErr = err;
+        if (i + 1 < addrs.length && (err?.code === 'ECONNREFUSED' || /ECONNREFUSED/.test(String(err?.message || '')))) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr || new Error('offline_loopback_only');
+  };
+
   const proxyFetch = async (urlStr, init = {}) => {
     const signal = init?.signal || null;
     if (signal?.aborted) throw new Error('Request aborted');
+    const strictLoopback = isStrictLoopbackOnly(options);
+    if (strictLoopback) {
+      let currentParsed = assertLoopbackUrl(urlStr);
+      const requestedRedirect = init?.redirect || 'follow';
+      const maxRedirects = Number.isInteger(options.maxRedirects) && options.maxRedirects >= 0 ? options.maxRedirects : 5;
+      let curInit = { ...init, redirect: 'manual' };
+      for (let hops = 0; ; hops += 1) {
+        if (signal?.aborted) throw new Error('Request aborted');
+        const res = await dispatchStrictLoopbackHop(currentParsed, curInit);
+        const status = Number(res?.status) || 0;
+        if (status < 300 || status >= 400) return res;
+        const loc = typeof res?.headers?.get === 'function' ? res.headers.get('location') : null;
+        if (loc) {
+          let nextUrl;
+          try {
+            nextUrl = assertLoopbackUrl(loc, currentParsed.href);
+          } catch (err) {
+            try { await res?.body?.cancel?.(); } catch {}
+            throw err;
+          }
+          if (requestedRedirect === 'manual') return res;
+          if (requestedRedirect === 'error') {
+            try { await res?.body?.cancel?.(); } catch {}
+            throw new Error(`Redirect blocked (HTTP ${status})`);
+          }
+          if (hops >= maxRedirects) {
+            try { await res?.body?.cancel?.(); } catch {}
+            throw new Error('Too many redirects');
+          }
+          try { await res?.body?.cancel?.(); } catch {}
+          const crossOrigin = currentParsed.origin !== nextUrl.origin;
+          const prevMethod = String(curInit.method || 'GET').toUpperCase();
+          const downgradeToGet = status === 303 || ((status === 301 || status === 302) && prevMethod === 'POST');
+          const stripNames = [];
+          if (crossOrigin) stripNames.push(...CROSS_ORIGIN_STRIP_HEADERS);
+          if (downgradeToGet) stripNames.push(...BODY_STRIP_HEADERS);
+          if (downgradeToGet) {
+            const { body: _dropBody, ...restInit } = curInit;
+            curInit = { ...restInit, method: 'GET', redirect: 'manual' };
+          } else {
+            curInit = { ...curInit, redirect: 'manual' };
+          }
+          if (stripNames.length > 0 && curInit.headers) {
+            curInit = { ...curInit, headers: stripHeadersForRedirect(curInit.headers, stripNames) };
+          }
+          currentParsed = nextUrl;
+          continue;
+        }
+        if (requestedRedirect === 'error') {
+          try { await res?.body?.cancel?.(); } catch {}
+          throw new Error(`Redirect blocked (HTTP ${status})`);
+        }
+        return res;
+      }
+    }
     const proxyInfo = await resolveProxyForUrl(urlStr, signal);
     if (!proxyInfo) {
       if (typeof directFetchFn !== 'function') throw new Error('fetch_unavailable');

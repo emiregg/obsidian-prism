@@ -7,7 +7,8 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
   AddonRegistry,
-  MAX_MANIFEST_BYTES,
+  GITHUB_REPO,
+  TRUSTED_ADDON_HOSTS,
   isLabEnabled,
   isTrustedAddonUrl,
   isValidSemver,
@@ -67,23 +68,19 @@ function createDirLink(targetDir, linkPath) {
   fs.symlinkSync(targetDir, linkPath, linkType);
 }
 
-test('isTrustedAddonUrl enforces HTTPS allowlist, RMvdesi/obsidian-prism repo prefix, and blocks ports/userInfo/traversal', () => {
-  // 允许的白名单 URL
-  const allowed = [
+test('isTrustedAddonUrl fails closed for all remote hosts in hardened offline fork (empty allowlist)', () => {
+  assert.equal(GITHUB_REPO, '');
+  assert.deepEqual(TRUSTED_ADDON_HOSTS, []);
+
+  // All remote URLs — including former upstream RMvdesi GitHub hosts and untrusted/SSRF URLs — must be rejected
+  const blocked = [
+    '',
     'https://github.com/RMvdesi/obsidian-prism/releases/download/v1.0.8/manifest.json',
     'https://raw.githubusercontent.com/RMvdesi/obsidian-prism/main/addons/demo/manifest.json',
     'https://api.github.com/repos/RMvdesi/obsidian-prism/releases/latest',
     'https://objects.githubusercontent.com/github-production-release-asset-123/asset.js?sig=abc',
     'https://release-assets.githubusercontent.com/asset/foo.js',
     'https://github-releases.githubusercontent.com/1234/demo.js',
-  ];
-  for (const url of allowed) {
-    assert.equal(isTrustedAddonUrl(url), true, `Expected trusted URL to pass: ${url}`);
-  }
-
-  // 严禁的非白名单 / SSRF / 绕过 URL
-  const blocked = [
-    '',
     'http://github.com/RMvdesi/obsidian-prism/releases/download/v1.0.8/manifest.json',
     'file:///etc/passwd',
     'data:application/json,{}',
@@ -107,7 +104,7 @@ test('isTrustedAddonUrl enforces HTTPS allowlist, RMvdesi/obsidian-prism repo pr
     'https://objects.githubusercontent.com/a%00b.js',
   ];
   for (const url of blocked) {
-    assert.equal(isTrustedAddonUrl(url), false, `Expected untrusted URL to be rejected: ${url}`);
+    assert.equal(isTrustedAddonUrl(url), false, `Expected remote URL to be rejected offline: ${url}`);
   }
 });
 
@@ -149,7 +146,8 @@ test('validateSafeRelativePath and validateAddonManifest block traversal, absolu
 
   const goodSha = sha256Hex('console.log(1);');
   const manifestUrl = 'https://raw.githubusercontent.com/RMvdesi/obsidian-prism/main/addons/sample/manifest.json';
-  const okManifest = validateAddonManifest(
+  // Remote manifest file URLs fail closed because TRUSTED_ADDON_HOSTS is empty offline
+  const blockedRemoteManifest = validateAddonManifest(
     {
       id: 'sample-addon',
       version: '1.2.3',
@@ -158,11 +156,19 @@ test('validateSafeRelativePath and validateAddonManifest block traversal, absolu
     },
     { manifestUrl }
   );
-  assert.equal(okManifest.ok, true);
-  assert.equal(
-    okManifest.manifest.files[0].url,
-    'https://raw.githubusercontent.com/RMvdesi/obsidian-prism/main/addons/sample/index.js'
+  assert.equal(blockedRemoteManifest.ok, false);
+  assert.equal(blockedRemoteManifest.error, 'missing_file_url');
+  const explicitRemoteManifest = validateAddonManifest(
+    {
+      id: 'sample-addon',
+      version: '1.2.3',
+      entry: 'index.js',
+      files: [{ path: 'index.js', sha256: goodSha, url: 'https://raw.githubusercontent.com/RMvdesi/obsidian-prism/main/addons/sample/index.js' }],
+    },
+    { manifestUrl }
   );
+  assert.equal(explicitRemoteManifest.ok, false);
+  assert.equal(explicitRemoteManifest.error, 'untrusted_addon_url');
 
   // 非法 ID / 非法 SHA / entry 不在 files[] / 非白名单 file.url
   assert.equal(
@@ -245,234 +251,59 @@ test('AddonRegistry bundled periodic-picker status performs strictly 0 network c
   }
 });
 
-test('AddonRegistry install verifies redirects, memory SHA-256, atomic rename, upgrade rollback, and leaves zero disk residue on mismatch', async () => {
+test('AddonRegistry remote install fails closed offline with 0 network calls while local listing/status/removal stay functional', async () => {
   const tmpDir = mkTempDir('prism-addon-install-');
+  let fetchCalls = 0;
   try {
     const addonsDir = path.join(tmpDir, 'addons');
-    const file1Body = 'export const hello = () => "v1";\n';
-    const file2Body = 'export const helper = 42;\n';
     const manifestUrl = 'https://github.com/RMvdesi/obsidian-prism/releases/download/v1.0.8/manifest.json';
-    const cdnFile1Url = 'https://objects.githubusercontent.com/github-production-release-asset-1/index.js';
-    const file2Url = 'https://raw.githubusercontent.com/RMvdesi/obsidian-prism/main/addons/demo-pack/lib/helper.js';
-
-    const manifestObj = {
-      id: 'demo-pack',
-      version: '1.0.0',
-      name: 'Demo Pack',
-      entry: 'index.js',
-      files: [
-        {
-          path: 'index.js',
-          url: 'https://github.com/RMvdesi/obsidian-prism/releases/download/v1.0.8/index.js',
-          sha256: sha256Hex(file1Body),
-          size: Buffer.byteLength(file1Body),
-        },
-        {
-          path: 'lib/helper.js',
-          url: file2Url,
-          sha256: sha256Hex(file2Body),
-          size: Buffer.byteLength(file2Body),
-        },
-      ],
-    };
-
-    const seenRedirectModes = [];
-    const routes = new Map([
-      [manifestUrl, () => makeMockResponse({ status: 200, body: JSON.stringify(manifestObj) })],
-      [
-        'https://github.com/RMvdesi/obsidian-prism/releases/download/v1.0.8/index.js',
-        () => makeMockResponse({ status: 302, headers: { location: cdnFile1Url } }),
-      ],
-      [cdnFile1Url, () => makeMockResponse({ status: 200, body: file1Body })],
-      [file2Url, () => makeMockResponse({ status: 200, body: file2Body })],
-    ]);
 
     const registry = new AddonRegistry({
       rootDir: ROOT,
       addonsDir,
-      fetchFn: async (url, opts) => {
-        seenRedirectModes.push(opts?.redirect);
-        const handler = routes.get(url);
-        if (!handler) return makeMockResponse({ status: 404 });
-        return handler();
+      fetchFn: async () => {
+        fetchCalls += 1;
+        return makeMockResponse({ status: 200, body: '{}' });
       },
     });
 
-    // 1) 正常安装（含合法 302 跳转至 objects.githubusercontent.com）
+    // 1) Remote install is disabled offline with 0 network calls and 0 disk writes
     const res = await registry.install({ manifestUrl });
-    assert.equal(res.ok, true);
-    assert.equal(res.id, 'demo-pack');
-    assert.equal(res.version, '1.0.0');
-    assert.equal(res.filesCount, 2);
-    assert.ok(seenRedirectModes.every((m) => m === 'manual'), 'Every fetch must enforce redirect: manual');
+    assert.equal(res.ok, false);
+    assert.equal(res.error, 'remote_addons_disabled_offline');
+    assert.equal(fetchCalls, 0);
+    assert.equal(fs.existsSync(addonsDir), false);
 
+    // _trustedFetch also rejects unconditionally offline
+    await assert.rejects(() => registry._trustedFetch(manifestUrl), /remote_addons_disabled_offline/);
+    assert.equal(fetchCalls, 0);
+
+    // 2) Locally installed non-bundled addon is discoverable and safely removable
     const installedDir = path.join(addonsDir, 'demo-pack');
-    assert.equal(fs.readFileSync(path.join(installedDir, 'index.js'), 'utf8'), file1Body);
-    assert.equal(fs.readFileSync(path.join(installedDir, 'lib', 'helper.js'), 'utf8'), file2Body);
-    assert.equal(fs.existsSync(path.join(installedDir, 'manifest.json')), true);
-    // 无残留隐藏 staging/backup 目录
-    assert.deepEqual(fs.readdirSync(addonsDir), ['demo-pack']);
+    const localBody = 'export const hello = () => "local";\n';
+    fs.mkdirSync(installedDir, { recursive: true });
+    fs.writeFileSync(path.join(installedDir, 'index.js'), localBody, 'utf8');
+    fs.writeFileSync(
+      path.join(installedDir, 'manifest.json'),
+      JSON.stringify({
+        id: 'demo-pack',
+        version: '1.0.0',
+        entry: 'index.js',
+        files: [{ path: 'index.js', sha256: sha256Hex(localBody) }],
+      }),
+      'utf8'
+    );
 
-    // 列出与状态查询可见
     const status = registry.getAddonStatus('demo-pack');
     assert.equal(status.ok, true);
     assert.equal(status.addon.installed, true);
     assert.equal(status.addon.version, '1.0.0');
 
-    // 1b) 覆盖升级时若新版本 SHA-256 失败，旧版本文件 100% 完好无损；验签通过则原子替换为 v2
-    const v2BadUrl = 'https://raw.githubusercontent.com/RMvdesi/obsidian-prism/main/addons/demo-pack/v2-bad.json';
-    const v2TamperedFileUrl = 'https://raw.githubusercontent.com/RMvdesi/obsidian-prism/main/addons/demo-pack/v2-tampered.js';
-    routes.set(v2BadUrl, () =>
-      makeMockResponse({
-        status: 200,
-        body: JSON.stringify({
-          id: 'demo-pack',
-          version: '2.0.0',
-          entry: 'index.js',
-          files: [{ path: 'index.js', url: v2TamperedFileUrl, sha256: sha256Hex('good-v2') }],
-        }),
-      })
-    );
-    routes.set(v2TamperedFileUrl, () => makeMockResponse({ status: 200, body: 'corrupted-v2' }));
-    const v2BadRes = await registry.install({ manifestUrl: v2BadUrl });
-    assert.equal(v2BadRes.ok, false);
-    assert.equal(v2BadRes.error, 'sha256_mismatch');
-    assert.equal(fs.readFileSync(path.join(installedDir, 'index.js'), 'utf8'), file1Body, 'Existing v1 must remain intact on failed upgrade');
-
-    const v2Body = 'export const hello = () => "v2";\n';
-    const v2GoodUrl = 'https://raw.githubusercontent.com/RMvdesi/obsidian-prism/main/addons/demo-pack/v2-good.json';
-    const v2FileUrl = 'https://raw.githubusercontent.com/RMvdesi/obsidian-prism/main/addons/demo-pack/v2.js';
-    routes.set(v2GoodUrl, () =>
-      makeMockResponse({
-        status: 200,
-        body: JSON.stringify({
-          id: 'demo-pack',
-          version: '2.0.0',
-          entry: 'index.js',
-          files: [{ path: 'index.js', url: v2FileUrl, sha256: sha256Hex(v2Body) }],
-        }),
-      })
-    );
-    routes.set(v2FileUrl, () => makeMockResponse({ status: 200, body: v2Body }));
-    const v2GoodRes = await registry.install({ manifestUrl: v2GoodUrl });
-    assert.equal(v2GoodRes.ok, true);
-    assert.equal(v2GoodRes.version, '2.0.0');
-    assert.equal(fs.readFileSync(path.join(installedDir, 'index.js'), 'utf8'), v2Body);
-    assert.equal(fs.existsSync(path.join(installedDir, 'lib', 'helper.js')), false, 'Old v1 files must be atomically replaced');
-    assert.deepEqual(fs.readdirSync(addonsDir), ['demo-pack'], 'No .backup-* or .staging-* residue after upgrade');
-
-    // 1c) 单文件超过 maxFileBytes 上限时拒绝写盘
-    const cappedRegistry = new AddonRegistry({
-      rootDir: ROOT,
-      addonsDir,
-      maxFileBytes: 2048,
-      fetchFn: async (url) => {
-        const handler = routes.get(url);
-        return handler ? handler() : makeMockResponse({ status: 404 });
-      },
-    });
-    const bigFileBuf = Buffer.alloc(4096, 0x61);
-    const bigFileManifestUrl = 'https://raw.githubusercontent.com/RMvdesi/obsidian-prism/main/addons/too-big/manifest.json';
-    const bigFileUrl = 'https://raw.githubusercontent.com/RMvdesi/obsidian-prism/main/addons/too-big/big.bin';
-    routes.set(bigFileManifestUrl, () =>
-      makeMockResponse({
-        status: 200,
-        body: JSON.stringify({
-          id: 'too-big',
-          version: '1.0.0',
-          files: [{ path: 'big.bin', url: bigFileUrl, sha256: sha256Hex(bigFileBuf) }],
-        }),
-      })
-    );
-    routes.set(bigFileUrl, () => makeMockResponse({ status: 200, body: bigFileBuf }));
-    const bigFileRes = await cappedRegistry.install({ manifestUrl: bigFileManifestUrl });
-    assert.equal(bigFileRes.ok, false);
-    assert.equal(bigFileRes.error, 'payload_too_large');
-    assert.equal(fs.existsSync(path.join(addonsDir, 'too-big')), false);
-
-    // 2) SHA-256 不匹配：全新安装拒绝写盘，零目录残留
-    const badManifestUrl = 'https://raw.githubusercontent.com/RMvdesi/obsidian-prism/main/addons/bad-sha/manifest.json';
-    const badFileUrl = 'https://raw.githubusercontent.com/RMvdesi/obsidian-prism/main/addons/bad-sha/main.js';
-    routes.set(badManifestUrl, () =>
-      makeMockResponse({
-        status: 200,
-        body: JSON.stringify({
-          id: 'bad-sha',
-          version: '1.0.0',
-          files: [{ path: 'main.js', url: badFileUrl, sha256: sha256Hex('expected-content') }],
-        }),
-      })
-    );
-    routes.set(badFileUrl, () => makeMockResponse({ status: 200, body: 'tampered-content!' }));
-
-    const badRes = await registry.install({ manifestUrl: badManifestUrl });
-    assert.equal(badRes.ok, false);
-    assert.equal(badRes.error, 'sha256_mismatch');
-    assert.equal(fs.existsSync(path.join(addonsDir, 'bad-sha')), false, 'Target dir must not exist on SHA-256 mismatch');
-    assert.deepEqual(fs.readdirSync(addonsDir), ['demo-pack'], 'No staging residue allowed after failure');
-
-    // 3) 302 跨站劫持与超过 5 跳拦截
-    const hijackUrl = 'https://github.com/RMvdesi/obsidian-prism/releases/download/v1.0.8/hijack.json';
-    routes.set(hijackUrl, () =>
-      makeMockResponse({ status: 302, headers: { location: 'https://evil.example.com/steal.json' } })
-    );
-    const hijackRes = await registry.install({ manifestUrl: hijackUrl });
-    assert.equal(hijackRes.ok, false);
-    assert.equal(hijackRes.error, 'untrusted_redirect_url');
-
-    const crossRepoHijack = 'https://github.com/RMvdesi/obsidian-prism/releases/download/v1.0.8/cross-repo.json';
-    routes.set(crossRepoHijack, () =>
-      makeMockResponse({ status: 302, headers: { location: 'https://github.com/attacker/evil/manifest.json' } })
-    );
-    const crossRepoRes = await registry.install({ manifestUrl: crossRepoHijack });
-    assert.equal(crossRepoRes.ok, false);
-    assert.equal(crossRepoRes.error, 'untrusted_redirect_url');
-
-    const portRedirect = 'https://github.com/RMvdesi/obsidian-prism/releases/download/v1.0.8/port.json';
-    routes.set(portRedirect, () =>
-      makeMockResponse({ status: 302, headers: { location: 'https://objects.githubusercontent.com:443/a.json' } })
-    );
-    const portRes = await registry.install({ manifestUrl: portRedirect });
-    assert.equal(portRes.ok, false);
-    assert.equal(portRes.error, 'untrusted_redirect_url');
-
-    // 超过 5 跳重定向循环
-    const loopUrl = 'https://github.com/RMvdesi/obsidian-prism/releases/download/v1.0.8/loop.json';
-    routes.set(loopUrl, () => makeMockResponse({ status: 302, headers: { location: loopUrl } }));
-    const loopRes = await registry.install({ manifestUrl: loopUrl });
-    assert.equal(loopRes.ok, false);
-    assert.equal(loopRes.error, 'too_many_redirects');
-
-    // 4) 超大 manifest (> 512 KiB) 拦截
-    const hugeManifestUrl = 'https://raw.githubusercontent.com/RMvdesi/obsidian-prism/main/addons/huge/manifest.json';
-    routes.set(hugeManifestUrl, () =>
-      makeMockResponse({ status: 200, body: Buffer.alloc(MAX_MANIFEST_BYTES + 64, 0x20) })
-    );
-    const hugeRes = await registry.install({ manifestUrl: hugeManifestUrl });
-    assert.equal(hugeRes.ok, false);
-    assert.equal(hugeRes.error, 'payload_too_large');
-
-    // 5) 禁止覆盖内置 bundled periodic-picker
-    const spoofBundledUrl = 'https://raw.githubusercontent.com/RMvdesi/obsidian-prism/main/addons/spoof/manifest.json';
-    routes.set(spoofBundledUrl, () =>
-      makeMockResponse({
-        status: 200,
-        body: JSON.stringify({
-          id: 'periodic-picker',
-          version: '9.9.9',
-          files: [{ path: 'index.js', url: file2Url, sha256: sha256Hex(file2Body) }],
-        }),
-      })
-    );
-    const spoofRes = await registry.install({ manifestUrl: spoofBundledUrl });
-    assert.equal(spoofRes.ok, false);
-    assert.equal(spoofRes.error, 'cannot_override_bundled_addon');
-
-    // 6) 安全卸载外部扩展
     const rmRes = registry.remove('demo-pack');
     assert.equal(rmRes.ok, true);
     assert.equal(rmRes.removed, true);
     assert.equal(fs.existsSync(installedDir), false);
+    assert.equal(fetchCalls, 0);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -539,7 +370,7 @@ test('AddonRegistry blocks symlink/junction targets, redline addonsDir, and hija
 
     const installOverLink = await registry.install({ manifestUrl });
     assert.equal(installOverLink.ok, false);
-    assert.equal(installOverLink.error, 'refused_symlink_target');
+    assert.equal(installOverLink.error, 'remote_addons_disabled_offline');
     assert.equal(fs.readFileSync(victimFile, 'utf8'), 'do-not-touch');
     assert.equal(fs.existsSync(path.join(outsideVictim, 'index.js')), false);
 
@@ -629,14 +460,20 @@ test('PrismDaemon executeRepoAction gates addons-* behind OBSIDIAN_PRISM_ADDONS_
     assert.equal(fetchCalls, 0);
 
     const instRes = await daemon.executeRepoAction({ action: 'addons-install', manifestUrl });
-    assert.equal(instRes.ok, true);
-    assert.equal(instRes.id, 'lab-mod');
-    assert.equal(fs.existsSync(path.join(addonsDir, 'lab-mod', 'mod.js')), true);
+    assert.equal(instRes.ok, false);
+    assert.equal(instRes.error, 'remote_addons_disabled_offline');
+    assert.equal(fetchCalls, 0);
+
+    // Locally present non-bundled addon can still be removed via lab action
+    const localLabDir = path.join(addonsDir, 'lab-mod');
+    fs.mkdirSync(localLabDir, { recursive: true });
+    fs.writeFileSync(path.join(localLabDir, 'mod.js'), codeBody, 'utf8');
+    fs.writeFileSync(path.join(localLabDir, 'manifest.json'), JSON.stringify({ id: 'lab-mod', version: '1.0.0', entry: 'mod.js' }), 'utf8');
 
     const rmRes = await daemon.executeRepoAction({ action: 'addons-remove', id: 'lab-mod' });
     assert.equal(rmRes.ok, true);
     assert.equal(rmRes.removed, true);
-    assert.equal(fs.existsSync(path.join(addonsDir, 'lab-mod')), false);
+    assert.equal(fs.existsSync(localLabDir), false);
   } finally {
     if (prevLab === undefined) delete process.env.OBSIDIAN_PRISM_ADDONS_LAB;
     else process.env.OBSIDIAN_PRISM_ADDONS_LAB = prevLab;

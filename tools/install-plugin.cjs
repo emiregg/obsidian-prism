@@ -462,7 +462,7 @@ function syncHostPluginRegistry(configDir, enable) {
 const ROOT_FILES_TO_SYNC = SYNC_ROOT_FILES;
 
 const MACOS_LAUNCHER_APP_NAME = "Antigravity Prism.app";
-const MACOS_LAUNCHER_BUNDLE_ID = "io.github.rmvdesi.obsidian-prism.launcher";
+const MACOS_LAUNCHER_BUNDLE_ID = "io.github.emiregg.obsidian-prism.launcher";
 const MACOS_LAUNCHER_MARKER_REL = path.join("Contents", "Resources", ".obsidian-prism-launcher");
 
 function escapeXmlText(str) {
@@ -846,7 +846,7 @@ function isManagedMacosLauncherBundle(appPath) {
       if (!plistStat.isSymbolicLink() && plistStat.isFile()) {
         const rawPlist = fs.readFileSync(plistPath, "utf8");
         if (
-          /<key>\s*CFBundleIdentifier\s*<\/key>\s*<string>\s*io\.github\.rmvdesi\.obsidian-prism\.launcher\s*<\/string>/.test(
+          /<key>\s*CFBundleIdentifier\s*<\/key>\s*<string>\s*io\.github\.emiregg\.obsidian-prism\.launcher\s*<\/string>/.test(
             rawPlist
           )
         ) {

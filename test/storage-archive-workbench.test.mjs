@@ -640,6 +640,7 @@ test('PrismDaemon: storage-detail, confirmed >14d prepare-archive, multi-batch r
     };
     const fakeEntry = {
       mainFrameId: 'frame-main',
+      sidebarHostVerified: true,
       contextFrames: new Map([[1, { frameId: 'frame-main', isDefault: true, type: 'default' }]]),
       session: {
         closed: false,

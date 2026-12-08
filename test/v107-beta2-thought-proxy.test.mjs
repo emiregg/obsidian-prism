@@ -676,7 +676,17 @@ test('1) cdp.js: merges PR #20 nav-outline-trigger cleanup, excludes thought fro
   assert.ok(p1 && p2 && p3 && p4);
 });
 
-test('2) Native Node SOCKS5/SOCKS5H tunnel: RFC 1928 no-auth, RFC 1929 auth + remote DNS, TLS-over-SOCKS5, credential redaction & zero socket leaks', async () => {
+function enableRemoteOutboundForTest(t) {
+  const prev = process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+  process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = '1';
+  t.after(() => {
+    if (prev === undefined) delete process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+    else process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = prev;
+  });
+}
+
+test('2) Native Node SOCKS5/SOCKS5H tunnel: RFC 1928 no-auth, RFC 1929 auth + remote DNS, TLS-over-SOCKS5, credential redaction & zero socket leaks', async (t) => {
+  enableRemoteOutboundForTest(t);
   const tmpDir = mkRealTempDir('prism-socks5-e2e-');
   const targetSockets = new Set();
   const seenTargetHeaders = [];
@@ -865,7 +875,8 @@ test('2) Native Node SOCKS5/SOCKS5H tunnel: RFC 1928 no-auth, RFC 1929 auth + re
   }
 });
 
-test('3) Custom proxy priority, proxyMode (auto/custom/direct), OS SOCKS5 detection, backward compat & instant proxy cache refresh', () => {
+test('3) Custom proxy priority, proxyMode (auto/custom/direct), OS SOCKS5 detection, backward compat & instant proxy cache refresh', (t) => {
+  enableRemoteOutboundForTest(t);
   const tmpDir = mkRealTempDir('prism-proxy-prio-');
   try {
     // Legacy config without new fields loads cleanly with safe defaults
@@ -977,7 +988,8 @@ test('3) Custom proxy priority, proxyMode (auto/custom/direct), OS SOCKS5 detect
   }
 });
 
-test('4) Issue #27 five root-cause regressions: streaming wakeup without flags.l, quiet-gate flicker rescue, fine quickPanelStamp, >48k chunking/notice, and cooldown trigger-badge retry', async () => {
+test('4) Issue #27 five root-cause regressions: streaming wakeup without flags.l, quiet-gate flicker rescue, fine quickPanelStamp, >48k chunking/notice, and cooldown trigger-badge retry', async (t) => {
+  enableRemoteOutboundForTest(t);
   const clientSrc = fs.readFileSync(path.join(ROOT_DIR, 'vendor', 'thought-translator', 'thought-client.js'), 'utf8');
 
   // A) Backend >48k oversized thought language check & safe chunked translation (never silently skipped!)
@@ -1181,7 +1193,8 @@ test('4) Issue #27 five root-cause regressions: streaming wakeup without flags.l
   }
 });
 
-test('5) Issue #27 tool execution summaries: default OFF, merged single batch request, strict identifier protection, fail-closed integrity, and instant lossless restore on OFF', async () => {
+test('5) Issue #27 tool execution summaries: default OFF, merged single batch request, strict identifier protection, fail-closed integrity, and instant lossless restore on OFF', async (t) => {
+  enableRemoteOutboundForTest(t);
   // A) Identifier protection & restoration unit checks
   const sample1 = 'Read A1_R1.log #L1-38 with --tail (Exited with code 0)';
   const p1 = protectToolSummaryIdentifiers(sample1);
@@ -1501,7 +1514,8 @@ test('7) Workspace cleanliness: zero .bundle-cache.json leftover in repository r
   );
 });
 
-test('8) Red-team #192 [P0-2]: tool-batch rejects >64KB payload, flattens newlines/escapes [N], rejects duplicate idx & removes single-item unnumbered blind accept', async () => {
+test('8) Red-team #192 [P0-2]: tool-batch rejects >64KB payload, flattens newlines/escapes [N], rejects duplicate idx & removes single-item unnumbered blind accept', async (t) => {
+  enableRemoteOutboundForTest(t);
   const tmpDir = mkRealTempDir('prism-rt-p02-');
   try {
     const capturedQueries = [];
@@ -1615,7 +1629,8 @@ test('8) Red-team #192 [P0-2]: tool-batch rejects >64KB payload, flattens newlin
   }
 });
 
-test('9) Red-team #192 [P1-1 & P2-3 UI]: proxyMode=auto ignores customProxyUrl, mask mismatch rejected consistently, auto-switch custom on input, and unloaded save/test guard', async () => {
+test('9) Red-team #192 [P1-1 & P2-3 UI]: proxyMode=auto ignores customProxyUrl, mask mismatch rejected consistently, auto-switch custom on input, and unloaded save/test guard', async (t) => {
+  enableRemoteOutboundForTest(t);
   const tmpDir = mkRealTempDir('prism-rt-p11-');
   try {
     // A) Legacy config with non-empty customProxyUrl and missing proxyMode normalizes to 'custom'
@@ -1795,7 +1810,8 @@ test('9) Red-team #192 [P1-1 & P2-3 UI]: proxyMode=auto ignores customProxyUrl, 
   }
 });
 
-test('10) Red-team #192 [P1-2, P1-3 & P2-4]: detached DOM pruning, React TextNode reuse orig refresh, __OPID/__OPCODE collision immunity, and toolSummaryFailedUntil 512 cap', async () => {
+test('10) Red-team #192 [P1-2, P1-3 & P2-4]: detached DOM pruning, React TextNode reuse orig refresh, __OPID/__OPCODE collision immunity, and toolSummaryFailedUntil 512 cap', async (t) => {
+  enableRemoteOutboundForTest(t);
   // A) P1-3: __OPID_N__ collision prevention
   assert.equal(isToolSummaryTranslatable('Check `__OPID_0__` in `foo.js`', 'zh-CN'), false);
   assert.equal(isToolSummaryTranslatable('Inspect __ OPID_1 __ value in config', 'zh-CN'), false);
@@ -1936,7 +1952,8 @@ test('10) Red-team #192 [P1-2, P1-3 & P2-4]: detached DOM pruning, React TextNod
   }
 });
 
-test('11) Red-team #192 [P2-1 & P2-2]: CONNECT 15s timeout, handover RST crash guard, and socks5: local DNS + SSRF check vs socks5h: remote DNS', async () => {
+test('11) Red-team #192 [P2-1 & P2-2]: CONNECT 15s timeout, handover RST crash guard, and socks5: local DNS + SSRF check vs socks5h: remote DNS', async (t) => {
+  enableRemoteOutboundForTest(t);
   const tmpDir = mkRealTempDir('prism-rt-p2-');
   const servers = [];
   const sockets = new Set();
@@ -2202,7 +2219,8 @@ test('13) CodeQL High alerts zero-regression: 0 rejectUnauthorized:false, 0 HTML
   ch5Env.sandbox.__agPrismThought.destroy();
 });
 
-test('14) Conversation titles auto-translation: config persistence, safe filtering, identifier protection, React TextNode reuse, detached pruning, lossless restore & 8-locale UI', async () => {
+test('14) Conversation titles auto-translation: config persistence, safe filtering, identifier protection, React TextNode reuse, detached pruning, lossless restore & 8-locale UI', async (t) => {
+  enableRemoteOutboundForTest(t);
   const tmpDir = mkRealTempDir('prism-titles-');
   try {
     // A) Legacy config backward compat: missing translateTitles defaults to false
@@ -2509,7 +2527,8 @@ function hasUrlHostname(rawUrl, expectedHostname) {
   }
 }
 
-test('15) One-click Thought Diagnostics: all states, 5s bounded timeout, strict secret redaction & 8-locale 4-item UI strip', async () => {
+test('15) One-click Thought Diagnostics: all states, 5s bounded timeout, strict secret redaction & 8-locale 4-item UI strip', async (t) => {
+  enableRemoteOutboundForTest(t);
   const tmpDir = mkRealTempDir('prism-diag-');
   try {
     // A) Off mode & incomplete AI profile (no network call)
@@ -2559,13 +2578,13 @@ test('15) One-click Thought Diagnostics: all states, 5s bounded timeout, strict 
       ],
     });
 
-    // 1) mode=off -> skipped connectivity, flags & redacted proxies reported
+    // 1) mode=off -> skipped connectivity & OS proxy probing (strict zero-probe when off)
     const diagOff = await svc.diagnose({ mode: 'off' });
     assert.equal(diagOff.ok, true);
     assert.equal(diagOff.mode, 'off');
     assert.equal(diagOff.proxyMode, 'custom');
-    assert.equal(diagOff.effectiveProxy, 'http://••••@127.0.0.1:7890');
-    assert.equal(diagOff.osProxyDetected, 'http://••••@127.0.0.1:8888');
+    assert.equal(diagOff.effectiveProxy, '');
+    assert.equal(diagOff.osProxyDetected, '');
     assert.equal(diagOff.translateToolSummaries, true);
     assert.equal(diagOff.translateTitles, true);
     assert.equal(diagOff.connectivity.skipped, true);
@@ -2575,9 +2594,14 @@ test('15) One-click Thought Diagnostics: all states, 5s bounded timeout, strict 
     assert.equal(offJson.includes('ProxySecret42'), false, 'Custom proxy password must never appear in diagnose output');
     assert.equal(offJson.includes('OsSecretPass99'), false, 'OS proxy password must never appear in diagnose output');
 
-    // 2) mode=ai with missing API key -> profileReady=false, zero network probes
+    // 2) mode=ai with missing API key -> profileReady=false, zero network probes, redacted proxies reported
     const diagIncomplete = await svc.diagnose({ mode: 'ai' });
     assert.equal(diagIncomplete.profileReady, false);
+    assert.equal(diagIncomplete.effectiveProxy, 'http://••••@127.0.0.1:7890');
+    assert.equal(diagIncomplete.osProxyDetected, 'http://••••@127.0.0.1:8888');
+    const incJson = JSON.stringify(diagIncomplete);
+    assert.equal(incJson.includes('ProxySecret42'), false, 'Custom proxy password must never appear in diagnose output');
+    assert.equal(incJson.includes('OsSecretPass99'), false, 'OS proxy password must never appear in diagnose output');
     assert.ok(diagIncomplete.profileIssues.includes('missing_api_key'));
     assert.equal(diagIncomplete.connectivity.ok, false);
     assert.equal(diagIncomplete.connectivity.reason, 'missing_api_key');
@@ -2720,7 +2744,8 @@ test('15) One-click Thought Diagnostics: all states, 5s bounded timeout, strict 
   }
 });
 
-test('16) Red-team #229 regressions: full secret redaction (URL-encoded/Base64/env/osCfg/socks4), diagnose body cancel on 200/404/405 & zero-ReDoS whitespace slicing', async () => {
+test('16) Red-team #229 regressions: full secret redaction (URL-encoded/Base64/env/osCfg/socks4), diagnose body cancel on 200/404/405 & zero-ReDoS whitespace slicing', async (t) => {
+  enableRemoteOutboundForTest(t);
   const tmpDir = mkRealTempDir('prism-rt229-');
   try {
     const customApiKey = 'gw_secret+token/99=end';
@@ -3228,7 +3253,8 @@ test('17) Red-team #230 regressions: sidebarStudio attr, breadcrumb last-segment
   }
 });
 
-test('18) Red-team #256 [P1 #7]: composeAbortSignal uses managed ref-d timeout across GTX/AI-non-stream/AI-stream/batch with 0 leaked timers or abort listeners', async () => {
+test('18) Red-team #256 [P1 #7]: composeAbortSignal uses managed ref-d timeout across GTX/AI-non-stream/AI-stream/batch with 0 leaked timers or abort listeners', async (t) => {
+  enableRemoteOutboundForTest(t);
   const svcSrc = fs.readFileSync(path.join(ROOT_DIR, 'vendor', 'thought-translator', 'translator-service.mjs'), 'utf8');
   assert.equal(svcSrc.includes('AbortSignal.timeout('), false, 'translator-service.mjs must have 0 native AbortSignal.timeout() calls');
   const managedFnMatch = /function createManagedTimeoutSignal\([\s\S]*?\n\}/.exec(svcSrc);

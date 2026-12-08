@@ -1,16 +1,12 @@
-// Obsidian Prism v1.0.2 — Sidebar Studio v2 后端持久化、单写者事务与宿主权限服务
-// - 唯一纯状态机逻辑源：./state-machine.mjs（SCHEMA_VERSION = 2，Code / Chat 双极工作台）
-// - 持久化路径：~/.gemini/config/obsidian-prism-sidebar.json（独占写锁 + 0600 原子提交 + v1 原始备份与无损迁移）
-// - 沙盒模式（sandboxMode: true）：供 Workbench /studio 预览台使用，严格隔离临时目录与假宿主，绝不触碰真实配置
-// - 零全局 Code 权限写入：仅允许经 projectSettingsProvider 4 个项目级 setter 执行项目级权限隔离
-// - 零外部依赖，全部系统命令使用 execFile 参数数组（静态脚本 + 环境变量传参，满足 CodeQL 零告警）
-
+// Obsidian Prism — Sidebar Studio v2 Service
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile as cpExecFile } from 'node:child_process';
 import { resolveWindowsWatcherExePath, decodeBase64Utf8Path } from '../../src/security/win-picker.mjs';
+import { isBlockedPrivatePathSync } from '../../src/security/path-guard.mjs';
+const BLOCKED_PATH_MSG = 'Blocked sensitive or vault path';
 import _sl from '../../src/utils/service-locale.cjs';
 import _sm from '../../src/utils/service-messages-core.cjs';
 const sbMsg = _sm.getSidebarMessage;
@@ -83,12 +79,28 @@ const MAX_LIVE_RECEIPTS = LIMITS.MAX_RECEIPTS - 1;
 const MAX_EVICTED_RECEIPT_KEYS = 512;
 const KNOWLEDGE_SCOPE_REF = 'scope-knowledge-default';
 
-// macOS 选目录静态 AppleScript（通过 system attribute 读取环境变量）
 const MAC_PICK_FOLDER_AS = [
   'set pTitle to system attribute "AG_PRISM_PICK_TITLE"',
   'if pTitle is "" then set pTitle to "Select Folder"',
   'POSIX path of (choose folder with prompt pTitle)',
 ].join('\n');
+const MAC_PICK_FILES_AS = [
+  'set pTitle to system attribute "AG_PRISM_PICK_TITLE"',
+  'if pTitle is "" then set pTitle to "Select Files"',
+  'set picked to choose file with prompt pTitle with multiple selections allowed',
+  'set out to ""',
+  'repeat with f in picked',
+  'set out to out & (POSIX path of f) & linefeed',
+  'end repeat',
+  'return out',
+].join('\n');
+const PICK_TEXT_EXT_RE = /\.(txt|md|markdown|csv|json|xml|yaml|yml|css|js|mjs|ts|tsx|py|java|go|rs|sql|log|ini|toml)$/i;
+const PICK_MIME_BY_EXT = Object.freeze({
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif',
+  '.pdf': 'application/pdf', '.txt': 'text/plain', '.md': 'text/markdown', '.csv': 'text/csv', '.json': 'application/json',
+  '.xml': 'application/xml', '.yaml': 'text/yaml', '.yml': 'text/yaml', '.css': 'text/css', '.mp3': 'audio/mpeg', '.mp4': 'video/mp4',
+});
+const MAX_PICK_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 
 function isPlainObject(v) {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
@@ -152,9 +164,6 @@ function normalizePathForCompare(p) {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
-/**
- * 拦截远程 Windows UNC / SMB / NT 设备路径（独立纯函数，消除对 omni-viewer 的跨频道耦合）
- */
 export function isBlockedUncPath(rawInput) {
   if (!rawInput || typeof rawInput !== 'string') return false;
   let s = rawInput.trim();
@@ -213,9 +222,6 @@ function makeScopeRefFromPath(realDirPath) {
   return `scope-spk-${sha256Hex(norm).slice(0, 16)}`;
 }
 
-/**
- * 严格判定 targetPath 是否位于 baseDir 内部（允许等于 baseDir 仅当 allowEqual 为 true）
- */
 export function isPathInsideDir(baseDir, targetPath, allowEqual = false) {
   if (typeof baseDir !== 'string' || typeof targetPath !== 'string') return false;
   if (!baseDir.trim() || !targetPath.trim()) return false;
@@ -229,9 +235,6 @@ export function isPathInsideDir(baseDir, targetPath, allowEqual = false) {
   return true;
 }
 
-/**
- * 校验并清洗 Spark 沙盒目录名（严防路径穿越、分隔符、保留字与控制字符）
- */
 export function validateSparkBoxName(rawName, lang = 'en') {
   const err = (k, p) => ({ ok: false, error: sbMsg(k, lang, p) });
   if (typeof rawName !== 'string') return err('folderNameType');
@@ -328,24 +331,16 @@ function makeDefaultSandboxCatalog() {
   };
 }
 
-/**
- * 为 sandboxMode / Workbench `/studio` 构建严格隔离的假宿主适配器。
- * - 维护独立的项目级权限表与只读全局 Code TURBO 权限对照；
- * - 完整记录所有项目级权限审计条目，并断言 globalPermissionWrites 恒为 0；
- * - 支持通过 applyFixture 注入权限冲突、沙箱降级、WSL 确认、部分失败、崩溃点等场景。
- */
 export function createSandboxHostAdapter(sandboxRoot, opts = {}) {
   const projectsRoot = path.join(sandboxRoot, 'projects');
   fs.mkdirSync(projectsRoot, { recursive: true, mode: 0o700 });
 
-  // 预置一个与 Code 共享物理路径的沙盒演示目录（严格位于沙盒根内，供预览台演示“同目录双栖 · 非破坏保护”）
   const sharedCodeRepoName = 'obsidian-prism';
   const sharedCodeRepoDir = path.join(projectsRoot, sharedCodeRepoName);
   fs.mkdirSync(sharedCodeRepoDir, { recursive: true, mode: 0o700 });
   const sharedCodeRealDir = fs.realpathSync(sharedCodeRepoDir);
   const sharedCodeDirKeys = new Set([normalizePathForCompare(sharedCodeRealDir)]);
 
-  // 只读全局 Code 权限快照（本适配器不提供任何全局 setter，恒定为 TURBO 且写入次数为 0）
   const globalCodeSettings = Object.freeze({
     autoExecutionPolicy: 'turbo',
     fileAccessPolicy: 'allow-all',
@@ -784,8 +779,10 @@ function sanitizePublicOperation(operationId, op) {
 export class SidebarStudioService {
   constructor(options = {}) {
     this.sandboxMode = Boolean(options.sandboxMode);
+    this.configPath = typeof options.configPath === 'string' ? options.configPath : '';
     this.logger = typeof options.logger === 'function' ? options.logger : () => {};
     this._execFile = typeof options.execFile === 'function' ? options.execFile : defaultExecFilePromise;
+    this._pickFilesImpl = typeof options.pickFiles === 'function' ? options.pickFiles : null;
     this._now = typeof options.now === 'function' ? options.now : () => Date.now();
     this._platform = options.platform || process.platform;
     this._hasExplicitWatcherExe = Object.prototype.hasOwnProperty.call(options, 'watcherExePath');
@@ -799,6 +796,7 @@ export class SidebarStudioService {
     this._lockToken = randomId('lock', 8);
     this._ownedSandboxRoot = null;
     this._selectionTokens = new Map();
+    this._pickFileTokens = new Map();
     this._wslChallenges = new Map();
     this._pendingMessageBodies = new Map();
     this._bootDiagnostic = null;
@@ -903,7 +901,6 @@ export class SidebarStudioService {
     const busy = () => Object.assign(new Error('Sidebar state already has a writer or its lock cannot be verified'), {
       code: ERROR_CODES.BUSY,
     });
-    // 不把另一个实例尚未写完的锁当成陈旧锁。
     if (!Number.isSafeInteger(existing?.pid) || existing.pid <= 0 || !existing.token || isPidAlive(existing.pid)) throw busy();
     const recoveryPath = `${lockPath}.recovery`;
     const acquireRecoveryDir = () => {
@@ -913,7 +910,6 @@ export class SidebarStudioService {
       } catch (err) {
         if (err?.code !== 'EEXIST') throw err;
       }
-      // 检测到残留 .lock.recovery：若已过期且确为非符号链接目录，安全回收后原子重抢，防崩溃导致永久 BUSY 死锁
       let st;
       try {
         st = fs.lstatSync(recoveryPath);
@@ -1278,7 +1274,6 @@ export class SidebarStudioService {
       if (!isPlainObject(op)) continue;
       if (op.kind === 'send-chat-first' && op.status === 'pending') {
         if (op.phase === 'applying-permissions') {
-          // 宿主可能只完成部分写入，保留原基线并阻止自动重新应用。
           op.status = 'needs-reconciliation';
           op.updatedAt = now;
           op.error = makeRpcError(ERROR_CODES.NEEDS_RECONCILIATION, 'Project permission application was interrupted');
@@ -1286,7 +1281,6 @@ export class SidebarStudioService {
           if (scope) scope.permissionStatus = 'needs-reconciliation';
           changed = true;
         } else if (op.phase === 'delivering-message') {
-          // 投递阶段崩溃：无法确认宿主是否已接收，禁止盲目重放，进入核对态
           op.status = 'needs-reconciliation';
           op.updatedAt = now;
           op.error = makeRpcError(
@@ -1296,7 +1290,6 @@ export class SidebarStudioService {
           );
           changed = true;
         } else if (op.phase === 'message-confirmed') {
-          // 消息已确认送达但在提交完成态前崩溃：启动即自动补完归属
           const completed = reduce(
             this._state,
             {
@@ -1332,7 +1325,6 @@ export class SidebarStudioService {
           }
           changed = true;
         } else {
-          // 创建/权限/预留会话阶段重启且内存正文不可用：标记 needs-input，等待补交原消息复用同一操作
           op.status = 'needs-input';
           op.updatedAt = now;
           op.error = makeRpcError(
@@ -1345,7 +1337,6 @@ export class SidebarStudioService {
       }
     }
 
-    // 真机安全自愈：若历史未写过任何宿主项目权限（applied 为空、无 baseline）且无任何已预留会话或中断写权限操作，清除陈旧的零写入 needs-reconciliation 死锁
     if (!this.sandboxMode) {
       const blockedScopes = new Set();
       for (const op of Object.values(this._state.operations || {})) {
@@ -1455,10 +1446,6 @@ export class SidebarStudioService {
     };
   }
 
-  /**
-   * 仅限可信宿主确认弹窗（或测试/Workbench 假宿主）获取指定暂停操作的 WSL 一次性 challenge。
-   * 严禁通过 get-state / get-operation 等普通公开 RPC 暴露！
-   */
   getTrustedWslChallenge(operationId) {
     const entry = this._wslChallenges.get(operationId);
     if (!entry) return null;
@@ -1474,18 +1461,12 @@ export class SidebarStudioService {
     };
   }
 
-  /**
-   * 将任意任务串行排入单写者队列，杜绝并发读改写竞态。
-   */
   _enqueue(fn) {
     const next = this._queue.then(fn, fn);
     this._queue = next.catch(() => {});
     return next;
   }
 
-  /**
-   * 统一更新运行时宿主目录镜像（通过同一单写者队列提交，支持自动核对归属与视图回退）。
-   */
   updateCatalog(catalogPayload) {
     return this._enqueue(async () => {
       if (this._disposed) {
@@ -1510,9 +1491,6 @@ export class SidebarStudioService {
     });
   }
 
-  /**
-   * 仅 sandboxMode 可用：从固定 fixture 更新假目录、状态、能力或故障注入点（走同一单写者队列）。
-   */
   applyFixture(fixture = {}) {
     return this._enqueue(async () => {
       if (!this.sandboxMode || !this.hostAdapter) {
@@ -1547,7 +1525,6 @@ export class SidebarStudioService {
         this.hostAdapter.setCatalog(fixture.catalog);
       }
 
-      // 若显式要求同步重建某些测试归属（仅沙盒 fixture 场景），先校验再原子提交
       if (fixture.preset === 'dual-active-background') {
         const now = this._now();
         this.hostAdapter.setCatalog({
@@ -1602,9 +1579,6 @@ export class SidebarStudioService {
     });
   }
 
-  /**
-   * 仅 sandboxMode 可用：排空队列并生成全新临时状态与全新 storeId（旧 storeId 请求将触发 STALE_STATE）。
-   */
   resetSandbox() {
     return this._enqueue(async () => {
       if (!this.sandboxMode || !this.hostAdapter) {
@@ -1755,11 +1729,25 @@ export class SidebarStudioService {
     return rec;
   }
 
+  _isPrivate(p) {
+    return isBlockedPrivatePathSync(p, this.configPath ? { configPath: this.configPath } : undefined).blocked;
+  }
+
+  _isScopePathBlocked(dirPath, scope) {
+    if (typeof dirPath !== 'string' || !dirPath.trim()) return true;
+    const res = isBlockedPrivatePathSync(dirPath, this.configPath ? { configPath: this.configPath } : undefined);
+    if (!res.blocked) return false;
+    return !(scope?.scopeRef === KNOWLEDGE_SCOPE_REF && res.reason === 'sensitive' &&
+      normalizePathForCompare(dirPath) === normalizePathForCompare(this.knowledgeSpaceDir));
+  }
+
   _isScopeDirectoryCurrent(scope) {
     if (typeof scope?.realPath !== 'string' || !path.isAbsolute(scope.realPath) || hasControlChars(scope.realPath)) return false;
+    if (this._isScopePathBlocked(scope.realPath, scope)) return false;
     try {
       const real = fs.realpathSync(scope.realPath);
-      return normalizePathForCompare(real) === normalizePathForCompare(scope.realPath) && fs.statSync(real).isDirectory() &&
+      return !this._isScopePathBlocked(real, scope) &&
+        normalizePathForCompare(real) === normalizePathForCompare(scope.realPath) && fs.statSync(real).isDirectory() &&
         (!this.sandboxMode || isPathInsideDir(fs.realpathSync(this.sandboxRoot), real, false));
     } catch {
       return false;
@@ -1874,14 +1862,18 @@ export class SidebarStudioService {
     if (!check.ok) return { ok: false, error: makeRpcError(ERROR_CODES.INVALID_ARGUMENT, check.error) };
     const safeName = check.name;
     const sparkRoot = this.sandboxMode ? this.defaultSparkRoot : (this._state.prefs.sparkRoot || this.defaultSparkRoot);
+    const blk = () => ({ ok: false, error: makeRpcError(ERROR_CODES.INVALID_ARGUMENT, BLOCKED_PATH_MSG) });
+    if (this._isPrivate(sparkRoot)) return blk();
     let realSparkRoot;
     try {
       fs.mkdirSync(sparkRoot, { recursive: true, mode: 0o700 });
       if (fs.lstatSync(sparkRoot).isSymbolicLink()) return inv('sandboxRootSymlink');
       realSparkRoot = fs.realpathSync(sparkRoot);
     } catch { return pf('sandboxRootInitFailed'); }
+    if (this._isPrivate(realSparkRoot)) return blk();
     const candidatePath = path.resolve(realSparkRoot, safeName);
     if (!isPathInsideDir(realSparkRoot, candidatePath, false)) return inv('targetPathOutOfBounds');
+    if (this._isPrivate(candidatePath)) return blk();
     let created = false;
     try {
       if (fs.existsSync(candidatePath)) {
@@ -1889,6 +1881,7 @@ export class SidebarStudioService {
         if (lstat.isSymbolicLink()) return inv('refuseSymlinkTarget');
         const realExisting = fs.realpathSync(candidatePath);
         if (!isPathInsideDir(realSparkRoot, realExisting, false)) return inv('targetRealPathOutOfBounds');
+        if (this._isPrivate(realExisting)) return blk();
         if (!lstat.isDirectory()) return inv('sameNameFileExists');
         const selectionToken = this._issueSelectionToken(realExisting, safeName);
         return { ok: true, result: { name: safeName, displayName: safeName, created: false, selectionToken } };
@@ -1897,9 +1890,9 @@ export class SidebarStudioService {
       created = true;
       const postLstat = fs.lstatSync(candidatePath);
       const realCreated = fs.realpathSync(candidatePath);
-      if (postLstat.isSymbolicLink() || !isPathInsideDir(realSparkRoot, realCreated, false)) {
+      if (postLstat.isSymbolicLink() || !isPathInsideDir(realSparkRoot, realCreated, false) || this._isPrivate(realCreated)) {
         try { fs.rmdirSync(candidatePath); } catch {}
-        return inv('createdDirOutOfBounds');
+        return this._isPrivate(realCreated) ? blk() : inv('createdDirOutOfBounds');
       }
       const selectionToken = this._issueSelectionToken(realCreated, safeName);
       return { ok: true, result: { name: safeName, displayName: safeName, created, selectionToken } };
@@ -1915,63 +1908,32 @@ export class SidebarStudioService {
       if (picked.cancelled) {
         return { ok: true, result: { cancelled: true } };
       }
-      if (picked.error || !picked.realPath) {
-        return { ok: false, error: makeRpcError(ERROR_CODES.INVALID_ARGUMENT, picked.error || 'Invalid directory selection') };
-      }
-      const sharedWithCode = Boolean(
-        picked.sharedWithCode ||
-        (typeof this.hostAdapter.isPathSharedWithCode === 'function' && this.hostAdapter.isPathSharedWithCode(picked.realPath))
-      );
-      const selectionToken = this._issueSelectionToken(
-        picked.realPath,
-        picked.displayName || path.basename(picked.realPath),
-        { sharedWithCode }
-      );
-      return {
-        ok: true,
-        result: {
-          cancelled: false,
-          displayName: picked.displayName || path.basename(picked.realPath),
-          selectionToken,
-          sharedWithCode,
-        },
-      };
+      if (picked.error || !picked.realPath) return { ok: false, error: makeRpcError(ERROR_CODES.INVALID_ARGUMENT, picked.error || 'Invalid directory selection') };
+      if (this._isPrivate(picked.realPath)) return { ok: false, error: makeRpcError(ERROR_CODES.INVALID_ARGUMENT, BLOCKED_PATH_MSG) };
+      const sharedWithCode = Boolean(picked.sharedWithCode || this.hostAdapter.isPathSharedWithCode?.(picked.realPath));
+      const displayName = picked.displayName || path.basename(picked.realPath);
+      return { ok: true, result: { cancelled: false, displayName, selectionToken: this._issueSelectionToken(picked.realPath, displayName, { sharedWithCode }), sharedWithCode } };
     }
-
-    if (this.hostAdapter && typeof this.hostAdapter.pickProjectDirectory === 'function') {
+    if (typeof this.hostAdapter?.pickProjectDirectory === 'function') {
       const picked = await this.hostAdapter.pickProjectDirectory(payload || {});
       if (picked.cancelled) return { ok: true, result: { cancelled: true } };
-      if (!picked.realPath) {
-        return { ok: false, error: makeRpcError(ERROR_CODES.INVALID_ARGUMENT, picked.error || 'Invalid picked directory') };
-      }
+      if (!picked.realPath) return { ok: false, error: makeRpcError(ERROR_CODES.INVALID_ARGUMENT, picked.error || 'Invalid picked directory') };
       const realDir = fs.realpathSync(picked.realPath);
-      if (!fs.statSync(realDir).isDirectory()) {
-        return { ok: false, error: makeRpcError(ERROR_CODES.INVALID_ARGUMENT, 'Picked target is not a directory') };
-      }
+      if (!fs.statSync(realDir).isDirectory()) return { ok: false, error: makeRpcError(ERROR_CODES.INVALID_ARGUMENT, 'Picked target is not a directory') };
+      if (this._isPrivate(picked.realPath) || this._isPrivate(realDir)) return { ok: false, error: makeRpcError(ERROR_CODES.INVALID_ARGUMENT, BLOCKED_PATH_MSG) };
       const displayName = path.basename(realDir) || 'Project';
-      const sharedWithCode = Boolean(
-        picked.sharedWithCode ||
-        (typeof this.hostAdapter.isPathSharedWithCode === 'function' && this.hostAdapter.isPathSharedWithCode(realDir))
-      );
-      const selectionToken = this._issueSelectionToken(realDir, displayName, { sharedWithCode });
-      return { ok: true, result: { cancelled: false, displayName, selectionToken, sharedWithCode } };
+      const sharedWithCode = Boolean(picked.sharedWithCode || this.hostAdapter.isPathSharedWithCode?.(realDir));
+      return { ok: true, result: { cancelled: false, displayName, selectionToken: this._issueSelectionToken(realDir, displayName, { sharedWithCode }), sharedWithCode } };
     }
-
     const osPicked = await this.pickFolder(payload || {});
-    if (!osPicked.ok) {
-      return { ok: false, error: makeRpcError(ERROR_CODES.CAPABILITY_UNAVAILABLE, osPicked.error) };
-    }
-    if (osPicked.canceled || !osPicked.path) {
-      return { ok: true, result: { cancelled: true } };
-    }
+    if (!osPicked.ok) return { ok: false, error: makeRpcError(osPicked.blocked ? ERROR_CODES.INVALID_ARGUMENT : ERROR_CODES.CAPABILITY_UNAVAILABLE, osPicked.error) };
+    if (osPicked.canceled || !osPicked.path) return { ok: true, result: { cancelled: true } };
     try {
       const realDir = fs.realpathSync(osPicked.path);
-      if (!fs.statSync(realDir).isDirectory()) {
-        return { ok: false, error: makeRpcError(ERROR_CODES.INVALID_ARGUMENT, 'Selected path is not a directory') };
-      }
+      if (!fs.statSync(realDir).isDirectory()) return { ok: false, error: makeRpcError(ERROR_CODES.INVALID_ARGUMENT, 'Selected path is not a directory') };
+      if (this._isPrivate(osPicked.path) || this._isPrivate(realDir)) return { ok: false, error: makeRpcError(ERROR_CODES.INVALID_ARGUMENT, BLOCKED_PATH_MSG) };
       const displayName = path.basename(realDir) || 'Project';
-      const selectionToken = this._issueSelectionToken(realDir, displayName);
-      return { ok: true, result: { cancelled: false, displayName, selectionToken } };
+      return { ok: true, result: { cancelled: false, displayName, selectionToken: this._issueSelectionToken(realDir, displayName) } };
     } catch (err) {
       return { ok: false, error: makeRpcError(ERROR_CODES.INVALID_ARGUMENT, `Selected directory inaccessible: ${err?.message || err}`) };
     }
@@ -1988,6 +1950,13 @@ export class SidebarStudioService {
       : null;
     const scopeRef = op.scopeRef;
     const scopeRec = this._state.projectScopes[scopeRef];
+    if (this._isScopePathBlocked(scopeRec?.realPath, scopeRec)) {
+      op.status = 'failed';
+      op.updatedAt = this._now();
+      op.error = makeRpcError(ERROR_CODES.INVALID_ARGUMENT, BLOCKED_PATH_MSG);
+      this._saveStateAtomic(this._state);
+      return { ok: false, rev: this._state.rev, error: op.error };
+    }
     if (scopeRec?.realPath && typeof this.hostAdapter?.registerScopePath === 'function') {
       this.hostAdapter.registerScopePath(scopeRef, scopeRec.realPath);
     }
@@ -2013,7 +1982,7 @@ export class SidebarStudioService {
       return { ok: false, rev: this._state.rev, error: op.error };
     }
 
-    // 阶段 1：项目级零干扰权限隔离（严格仅写 projectSettingsProvider 4 个项目级 setter，0 次全局权限修改；同目录双栖走非破坏保护；无独立宿主 Project 的 Knowledge/轻量 Spark 走单会话 cascadeConfig 零写入隔离）
+    // Stage 1: project-level permission isolation
     let permRes;
     if (usesPerCascade) {
       if (typeof this.hostAdapter?.recordPerCascadeIsolationAudit === 'function') {
@@ -2150,6 +2119,13 @@ export class SidebarStudioService {
         this._saveStateAtomic(this._state);
         return { ok: false, rev: this._state.rev, error: op.error };
       }
+      const dirPath = this._state.projectScopes?.[scopeRef]?.realPath || '';
+      if (this._isScopePathBlocked(dirPath, this._state.projectScopes?.[scopeRef])) {
+        op.status = 'failed'; op.updatedAt = this._now();
+        op.error = makeRpcError(ERROR_CODES.INVALID_ARGUMENT, BLOCKED_PATH_MSG);
+        this._saveStateAtomic(this._state);
+        return { ok: false, rev: this._state.rev, error: op.error };
+      }
       let reserved;
       try {
         reserved = await this.hostAdapter.reserveSession({
@@ -2157,7 +2133,7 @@ export class SidebarStudioService {
           scopeRef,
           kind: op.placement.kind,
           title: Array.from(rawMessage).slice(0, 48).join(''),
-          dirPath: this._state.projectScopes?.[scopeRef]?.realPath || '',
+          dirPath,
           modelId: op.modelId || null,
           effort: op.effort || null,
         });
@@ -2396,20 +2372,11 @@ export class SidebarStudioService {
       };
     }
 
-    // 2. 旧 v1 三空间与全局权限写入 action 在 v2 服务统一返回版本错误
+    const errRes = (code, msg, retryable) => ({ ok: false, rev: this._state.rev, error: makeRpcError(code, msg, retryable), snapshot: this._buildSnapshot() });
     if (LEGACY_V1_UNSUPPORTED_ACTIONS.has(action)) {
-      return {
-        ok: false,
-        rev: this._state.rev,
-        error: makeRpcError(
-          ERROR_CODES.UNSUPPORTED_SCHEMA,
-          `Legacy v1 action "${action}" is unsupported in v2; global permission switching is disabled`
-        ),
-        snapshot: this._buildSnapshot(),
-      };
+      return errRes(ERROR_CODES.UNSUPPORTED_SCHEMA, `Legacy v1 action "${action}" is unsupported in v2; global permission switching is disabled`);
     }
 
-    // 3. 幂等回执优先检查（同一请求重试先查持久化回执，再做版本校验）
     const requestId = envelope.requestId;
     const fingerprint = requestId
       ? sha256Hex(canonicalStringify({ action, payload: envelope.payload }))
@@ -2419,133 +2386,52 @@ export class SidebarStudioService {
       const receiptHit = this._lookupReceipt(requestId, fingerprint);
       if (receiptHit.hit) {
         if (receiptHit.conflict) {
-          return {
-            ok: false,
-            rev: this._state.rev,
-            error: makeRpcError(
-              ERROR_CODES.IDEMPOTENCY_CONFLICT,
-              receiptHit.evictedReplay
-                ? 'RequestId was already compacted and cannot be replayed'
-                : 'Same requestId reused with different action or payload'
-            ),
-            snapshot: this._buildSnapshot(),
-          };
+          return errRes(
+            ERROR_CODES.IDEMPOTENCY_CONFLICT,
+            receiptHit.evictedReplay
+              ? 'RequestId was already compacted and cannot be replayed'
+              : 'Same requestId reused with different action or payload'
+          );
         }
-        return {
-          ...receiptHit.response,
-          snapshot: this._buildSnapshot(),
-        };
+        return { ...receiptHit.response, snapshot: this._buildSnapshot() };
       }
     }
 
-    // 4. 持久化状态写前版本门禁（storeId / baseRev）
     const isStateMutatingAction = action !== 'pick-project-directory' && action !== 'create-spark-box' && action !== 'pick-folder' && action !== 'reveal-folder';
     if (isStateMutatingAction) {
       const verErr = this._checkVersionGuard(envelope, { requireStore: true, requireBaseRev: true });
-      if (verErr) {
-        return { ok: false, rev: this._state.rev, error: verErr, snapshot: this._buildSnapshot() };
-      }
+      if (verErr) return { ok: false, rev: this._state.rev, error: verErr, snapshot: this._buildSnapshot() };
     }
 
     const payload = envelope.payload || {};
     const catalog = this._getRuntimeCatalog();
 
-    // 5. 纯状态机规约类动作统一提交 helper
     const commitPureEvent = (eventObj, extraFacts = {}) => {
       const res = reduce(this._state, eventObj, { catalog, ...extraFacts });
-      if (!res.ok) {
-        return {
-          ok: false,
-          rev: this._state.rev,
-          error: makeRpcError(res.error.code, res.error.message, res.error.retryable),
-          snapshot: this._buildSnapshot(),
-        };
-      }
+      if (!res.ok) return errRes(res.error.code, res.error.message, res.error.retryable);
       const nextState = res.nextState === this._state ? cloneJson(this._state) : res.nextState;
       const response = { ok: true, rev: nextState.rev, result: res.result };
-      if (requestId) {
-        this._recordReceiptOnState(nextState, requestId, fingerprint, response);
-      }
+      if (requestId) this._recordReceiptOnState(nextState, requestId, fingerprint, response);
       if (res.nextState !== this._state || requestId) {
-        try {
-          this._saveStateAtomic(nextState);
-        } catch (err) {
-          return {
-            ok: false,
-            rev: this._state.rev,
-            error: makeRpcError(ERROR_CODES.PERSISTENCE_FAILED, 'Failed persisting sidebar state', true),
-            snapshot: this._buildSnapshot(),
-          };
-        }
+        try { this._saveStateAtomic(nextState); }
+        catch { return errRes(ERROR_CODES.PERSISTENCE_FAILED, 'Failed persisting sidebar state', true); }
         this._state = nextState;
       }
       return { ...response, snapshot: this._buildSnapshot() };
     };
 
     switch (action) {
-      case 'switch-mode':
-        return commitPureEvent({ type: 'switch-mode', to: payload.to, navRev: payload.navRev });
-
-      case 'navigate':
-        return commitPureEvent({
-          type: 'navigate',
-          mode: payload.mode,
-          view: payload.view,
-          navRev: payload.navRev,
-        });
-
-      case 'open-background-task':
-        return commitPureEvent({
-          type: 'open-background-task',
-          targetMode: payload.targetMode,
-          cascadeId: payload.cascadeId,
-          navRev: payload.navRev,
-        });
-
-      case 'set-chat-draft':
-        return commitPureEvent({
-          type: 'set-chat-draft',
-          draft: payload.draft,
-          navRev: payload.navRev,
-          draftRev: payload.draftRev,
-        });
-
-      case 'create-knowledge-folder':
-        return commitPureEvent(
-          { type: 'create-knowledge-folder', name: payload.name },
-          { newId: randomId('kf', 6) }
-        );
-
-      case 'rename-knowledge-folder':
-        return commitPureEvent({
-          type: 'rename-knowledge-folder',
-          folderId: payload.folderId,
-          name: payload.name,
-        });
-
-      case 'set-knowledge-folder-collapsed':
-        return commitPureEvent({
-          type: 'set-knowledge-folder-collapsed',
-          folderId: payload.folderId,
-          collapsed: payload.collapsed,
-        });
-
+      case 'switch-mode': return commitPureEvent({ type: 'switch-mode', to: payload.to, navRev: payload.navRev });
+      case 'navigate': return commitPureEvent({ type: 'navigate', mode: payload.mode, view: payload.view, navRev: payload.navRev });
+      case 'open-background-task': return commitPureEvent({ type: 'open-background-task', targetMode: payload.targetMode, cascadeId: payload.cascadeId, navRev: payload.navRev });
+      case 'set-chat-draft': return commitPureEvent({ type: 'set-chat-draft', draft: payload.draft, navRev: payload.navRev, draftRev: payload.draftRev });
+      case 'create-knowledge-folder': return commitPureEvent({ type: 'create-knowledge-folder', name: payload.name }, { newId: randomId('kf', 6) });
+      case 'rename-knowledge-folder': return commitPureEvent({ type: 'rename-knowledge-folder', folderId: payload.folderId, name: payload.name });
+      case 'set-knowledge-folder-collapsed': return commitPureEvent({ type: 'set-knowledge-folder-collapsed', folderId: payload.folderId, collapsed: payload.collapsed });
       case 'delete-knowledge-folder': {
-        const childAction =
-          payload.childAction === 'archive' || payload.childAction === 'delete' ? payload.childAction : 'move-to-root';
-        const preview = reduce(
-          this._state,
-          { type: 'delete-knowledge-folder', folderId: payload.folderId, childAction },
-          { catalog }
-        );
-        if (!preview.ok) {
-          return {
-            ok: false,
-            rev: this._state.rev,
-            error: makeRpcError(preview.error.code, preview.error.message, preview.error.retryable),
-            snapshot: this._buildSnapshot(),
-          };
-        }
+        const childAction = payload.childAction === 'archive' || payload.childAction === 'delete' ? payload.childAction : 'move-to-root';
+        const preview = reduce(this._state, { type: 'delete-knowledge-folder', folderId: payload.folderId, childAction }, { catalog });
+        if (!preview.ok) return errRes(preview.error.code, preview.error.message, preview.error.retryable);
         if (childAction === 'archive' && Array.isArray(preview.result.archivedSessionIds)) {
           for (const cid of preview.result.archivedSessionIds) {
             if (typeof this.hostAdapter?.updateConversationAnnotations === 'function') {
@@ -2553,63 +2439,29 @@ export class SidebarStudioService {
             }
           }
         } else if (childAction === 'delete' && Array.isArray(preview.result.deletedSessionIds) && preview.result.deletedSessionIds.length > 0) {
-          if (typeof this.hostAdapter?.deleteConversation !== 'function') {
-            return {
-              ok: false,
-              rev: this._state.rev,
-              error: makeRpcError(ERROR_CODES.CAPABILITY_UNAVAILABLE, 'Host conversation deletion capability unavailable'),
-              snapshot: this._buildSnapshot(),
-            };
-          }
+          if (typeof this.hostAdapter?.deleteConversation !== 'function') return errRes(ERROR_CODES.CAPABILITY_UNAVAILABLE, 'Host conversation deletion capability unavailable');
           for (const cid of preview.result.deletedSessionIds) {
             const delRes = await this.hostAdapter.deleteConversation({ cascadeId: cid });
-            if (!delRes || delRes.ok !== true) {
-              return {
-                ok: false,
-                rev: this._state.rev,
-                error: makeRpcError(ERROR_CODES.CAPABILITY_UNAVAILABLE, `Failed deleting session ${cid}: ${delRes?.error || 'host rejected'}`),
-                snapshot: this._buildSnapshot(),
-              };
-            }
+            if (!delRes || delRes.ok !== true) return errRes(ERROR_CODES.CAPABILITY_UNAVAILABLE, `Failed deleting session ${cid}: ${delRes?.error || 'host rejected'}`);
           }
         }
-        return commitPureEvent({
-          type: 'delete-knowledge-folder',
-          folderId: payload.folderId,
-          childAction,
-        });
+        return commitPureEvent({ type: 'delete-knowledge-folder', folderId: payload.folderId, childAction });
       }
-
       case 'set-prefs': {
         const patch = isPlainObject(payload.patch) ? payload.patch : payload;
-        // 严禁在 v2 写入旧版全局权限快照字段
         if (Object.prototype.hasOwnProperty.call(patch, 'savedCodePermissionSnapshot')) {
-          return {
-            ok: false,
-            rev: this._state.rev,
-            error: makeRpcError(
-              ERROR_CODES.UNSUPPORTED_SCHEMA,
-              'savedCodePermissionSnapshot is archived in v2 and cannot be written'
-            ),
-            snapshot: this._buildSnapshot(),
-          };
+          return errRes(ERROR_CODES.UNSUPPORTED_SCHEMA, 'savedCodePermissionSnapshot is archived in v2 and cannot be written');
         }
         return commitPureEvent({ type: 'set-prefs', patch });
       }
-
       case 'pick-project-directory': {
         const picked = await this._handlePickProjectDirectory(payload);
-        if (!picked.ok) {
-          return { ok: false, rev: this._state.rev, error: picked.error, snapshot: this._buildSnapshot() };
-        }
+        if (!picked.ok) return { ok: false, rev: this._state.rev, error: picked.error, snapshot: this._buildSnapshot() };
         return { ok: true, rev: this._state.rev, result: picked.result, snapshot: this._buildSnapshot() };
       }
-
       case 'create-spark-box': {
         const created = await this._handleCreateSparkBox(payload);
-        if (!created.ok) {
-          return { ok: false, rev: this._state.rev, error: created.error, snapshot: this._buildSnapshot() };
-        }
+        if (!created.ok) return { ok: false, rev: this._state.rev, error: created.error, snapshot: this._buildSnapshot() };
         const response = { ok: true, rev: this._state.rev, result: created.result };
         if (requestId) {
           const next = cloneJson(this._state);
@@ -2619,86 +2471,41 @@ export class SidebarStudioService {
         }
         return { ...response, snapshot: this._buildSnapshot() };
       }
-
       case 'select-spark-project': {
         const tokenRec = this._consumeSelectionToken(payload.selectionToken);
-        if (!tokenRec) {
-          return {
-            ok: false,
-            rev: this._state.rev,
-            error: makeRpcError(ERROR_CODES.INVALID_ARGUMENT, 'Invalid or expired selectionToken'),
-            snapshot: this._buildSnapshot(),
-          };
-        }
+        if (!tokenRec) return errRes(ERROR_CODES.INVALID_ARGUMENT, 'Invalid or expired selectionToken');
         let realDir;
         try {
           realDir = fs.realpathSync(tokenRec.realPath);
-          if (!fs.statSync(realDir).isDirectory()) {
-            throw new Error('Target is not a directory');
-          }
-        } catch {
-          return {
-            ok: false,
-            rev: this._state.rev,
-            error: makeRpcError(ERROR_CODES.NOT_FOUND, 'Selected project directory no longer exists'),
-            snapshot: this._buildSnapshot(),
-          };
-        }
+          if (!fs.statSync(realDir).isDirectory()) throw new Error('Target is not a directory');
+        } catch { return errRes(ERROR_CODES.NOT_FOUND, 'Selected project directory no longer exists'); }
+        if (this._isPrivate(realDir)) return errRes(ERROR_CODES.INVALID_ARGUMENT, BLOCKED_PATH_MSG);
         if (normalizePathForCompare(realDir) !== normalizePathForCompare(tokenRec.realPath) ||
             (this.sandboxMode && !isPathInsideDir(fs.realpathSync(this.sandboxRoot), realDir, false))) {
-          return { ok: false, rev: this._state.rev, snapshot: this._buildSnapshot(),
-            error: makeRpcError(ERROR_CODES.INVALID_ARGUMENT, 'Selected directory identity changed') };
+          return errRes(ERROR_CODES.INVALID_ARGUMENT, 'Selected directory identity changed');
         }
         const scopeRef = makeScopeRefFromPath(realDir);
         const displayName = tokenRec.displayName || path.basename(realDir) || 'Spark Project';
         const isSharedWithCode = Boolean(
-          tokenRec.sharedWithCode ||
-          this._state.projectScopes[scopeRef]?.sharedWithCode ||
+          tokenRec.sharedWithCode || this._state.projectScopes[scopeRef]?.sharedWithCode ||
           (this.hostAdapter && typeof this.hostAdapter.isPathSharedWithCode === 'function' && this.hostAdapter.isPathSharedWithCode(realDir))
         );
-        const res = reduce(
-          this._state,
-          {
-            type: 'select-spark-project',
-            scopeRef,
-            name: displayName,
-            navRev: payload.navRev,
-            draftRev: payload.draftRev,
-          },
-          { catalog, newId: randomId('sp', 6) }
-        );
-        if (!res.ok) {
-          return {
-            ok: false,
-            rev: this._state.rev,
-            error: makeRpcError(res.error.code, res.error.message, res.error.retryable),
-            snapshot: this._buildSnapshot(),
-          };
-        }
+        const res = reduce(this._state, { type: 'select-spark-project', scopeRef, name: displayName, navRev: payload.navRev, draftRev: payload.draftRev }, { catalog, newId: randomId('sp', 6) });
+        if (!res.ok) return errRes(res.error.code, res.error.message, res.error.retryable);
         const nextState = res.nextState;
         if (!isPlainObject(nextState.projectScopes[scopeRef])) {
-          // 为固定 Knowledge 作用域保留一个槽位；不淘汰仍需人工核对的权限证据。
           const maxScopes = LIMITS.MAX_PROJECT_SCOPES - (Object.hasOwn(nextState.projectScopes, KNOWLEDGE_SCOPE_REF) ? 0 : 1);
           if (Object.keys(nextState.projectScopes).length >= maxScopes) {
             const active = new Set(nextState.sparkProjects.map((project) => project.scopeRef));
             const reusable = Object.keys(nextState.projectScopes).find((ref) => ref !== KNOWLEDGE_SCOPE_REF && !active.has(ref) &&
               nextState.projectScopes[ref].permissionStatus === 'restored' && !nextState.projectScopes[ref].baseline);
-            if (!reusable) return { ok: false, rev: this._state.rev, snapshot: this._buildSnapshot(),
-              error: makeRpcError(ERROR_CODES.LIMIT_EXCEEDED, 'Project permission scope capacity reached') };
+            if (!reusable) return errRes(ERROR_CODES.LIMIT_EXCEEDED, 'Project permission scope capacity reached');
             delete nextState.projectScopes[reusable];
           }
           nextState.projectScopes[scopeRef] = {
-            scopeRef,
-            kind: 'spark',
-            displayName,
-            realPath: realDir,
-            scopeGeneration: 1,
-            permissionStatus: isSharedWithCode ? 'non-destructive-shared' : 'pending',
-            degraded: false,
-            sharedWithCode: isSharedWithCode,
-            nonDestructive: isSharedWithCode,
-            baseline: null,
-            applied: null,
+            scopeRef, kind: 'spark', displayName, realPath: realDir, scopeGeneration: 1,
+            permissionStatus: isSharedWithCode ? 'non-destructive-shared' : 'pending', degraded: false,
+            sharedWithCode: isSharedWithCode, nonDestructive: isSharedWithCode, baseline: null, applied: null,
           };
         } else {
           nextState.projectScopes[scopeRef].displayName = displayName;
@@ -2706,382 +2513,81 @@ export class SidebarStudioService {
           if (isSharedWithCode) {
             nextState.projectScopes[scopeRef].sharedWithCode = true;
             nextState.projectScopes[scopeRef].nonDestructive = true;
-            if (nextState.projectScopes[scopeRef].permissionStatus === 'pending') {
-              nextState.projectScopes[scopeRef].permissionStatus = 'non-destructive-shared';
-            }
+            if (nextState.projectScopes[scopeRef].permissionStatus === 'pending') nextState.projectScopes[scopeRef].permissionStatus = 'non-destructive-shared';
           }
         }
         if (isSharedWithCode && this.hostAdapter && typeof this.hostAdapter.recordNonDestructiveSharedAudit === 'function') {
           this.hostAdapter.recordNonDestructiveSharedAudit(scopeRef, 'select-spark-project:shared-with-code');
         }
-        const resultOut = {
-          ...res.result,
-          sharedWithCode: isSharedWithCode,
-          nonDestructive: isSharedWithCode,
-        };
-        const response = { ok: true, rev: nextState.rev, result: resultOut };
+        const response = { ok: true, rev: nextState.rev, result: { ...res.result, sharedWithCode: isSharedWithCode, nonDestructive: isSharedWithCode } };
         if (requestId) this._recordReceiptOnState(nextState, requestId, fingerprint, response);
         this._saveStateAtomic(nextState);
         this._state = nextState;
         return { ...response, snapshot: this._buildSnapshot() };
       }
-
-      case 'set-spark-project-collapsed':
-        return commitPureEvent({
-          type: 'set-spark-project-collapsed',
-          sparkProjectId: payload.sparkProjectId,
-          collapsed: payload.collapsed,
-        });
-
-      case 'rename-spark-project':
-        return commitPureEvent({
-          type: 'rename-spark-project',
-          sparkProjectId: payload.sparkProjectId,
-          name: payload.name,
-        });
-
+      case 'set-spark-project-collapsed': return commitPureEvent({ type: 'set-spark-project-collapsed', sparkProjectId: payload.sparkProjectId, collapsed: payload.collapsed });
+      case 'rename-spark-project': return commitPureEvent({ type: 'rename-spark-project', sparkProjectId: payload.sparkProjectId, name: payload.name });
       case 'reveal-spark-project': {
-        if (this.sandboxMode) {
-          return {
-            ok: false,
-            rev: this._state.rev,
-            error: makeRpcError(ERROR_CODES.CAPABILITY_UNAVAILABLE, 'System folder reveal is disabled in sandboxMode'),
-            snapshot: this._buildSnapshot(),
-          };
-        }
-        const pid = payload.sparkProjectId;
-        const proj = (this._state.sparkProjects || []).find((p) => p.id === pid);
+        if (this.sandboxMode) return errRes(ERROR_CODES.CAPABILITY_UNAVAILABLE, 'System folder reveal is disabled in sandboxMode');
+        const proj = (this._state.sparkProjects || []).find((p) => p.id === payload.sparkProjectId);
         const realDir = proj ? this._state.projectScopes?.[proj.scopeRef]?.realPath : '';
-        if (!proj || !realDir) {
-          return {
-            ok: false,
-            rev: this._state.rev,
-            error: makeRpcError(ERROR_CODES.NOT_FOUND, 'Spark project directory not found'),
-            snapshot: this._buildSnapshot(),
-          };
-        }
+        if (!proj || !realDir) return errRes(ERROR_CODES.NOT_FOUND, 'Spark project directory not found');
         const revRes = await this.revealFolder({ path: realDir });
-        return {
-          ok: Boolean(revRes.ok),
-          rev: this._state.rev,
-          ...(revRes.ok ? { result: { revealed: true } } : { error: makeRpcError(ERROR_CODES.CAPABILITY_UNAVAILABLE, revRes.error || 'Reveal failed') }),
-          snapshot: this._buildSnapshot(),
-        };
+        return { ok: Boolean(revRes.ok), rev: this._state.rev, ...(revRes.ok ? { result: { revealed: true } } : { error: makeRpcError(ERROR_CODES.CAPABILITY_UNAVAILABLE, revRes.error || 'Reveal failed') }), snapshot: this._buildSnapshot() };
       }
-
       case 'list-spark-files': {
         const pid = payload.sparkProjectId;
         const proj = (this._state.sparkProjects || []).find((p) => p.id === pid);
         const scopeRec = proj ? this._state.projectScopes?.[proj.scopeRef] : null;
         const realDir = scopeRec?.realPath || '';
-        if (!proj || !scopeRec || !realDir) {
-          return {
-            ok: false,
-            rev: this._state.rev,
-            error: makeRpcError(ERROR_CODES.NOT_FOUND, 'Spark project directory not found'),
-            snapshot: this._buildSnapshot(),
-          };
-        }
-        if (!this._isScopeDirectoryCurrent(scopeRec)) {
-          return {
-            ok: false,
-            rev: this._state.rev,
-            error: makeRpcError(ERROR_CODES.PROJECT_SCOPE_CONFLICT, 'Spark project directory identity changed or is outside allowed root'),
-            snapshot: this._buildSnapshot(),
-          };
-        }
+        if (!proj || !scopeRec || !realDir) return errRes(ERROR_CODES.NOT_FOUND, 'Spark project directory not found');
+        if (!this._isScopeDirectoryCurrent(scopeRec)) return errRes(ERROR_CODES.PROJECT_SCOPE_CONFLICT, 'Spark project directory identity changed or is outside allowed root');
         try {
           const verifiedDir = fs.realpathSync(realDir);
-          if (
-            normalizePathForCompare(verifiedDir) !== normalizePathForCompare(realDir) ||
-            !fs.statSync(verifiedDir).isDirectory()
-          ) {
-            return {
-              ok: false,
-              rev: this._state.rev,
-              error: makeRpcError(ERROR_CODES.PROJECT_SCOPE_CONFLICT, 'Spark project directory identity mismatch'),
-              snapshot: this._buildSnapshot(),
-            };
-          }
-          if (this.sandboxMode && !isPathInsideDir(fs.realpathSync(this.sandboxRoot), verifiedDir, false)) {
-            return {
-              ok: false,
-              rev: this._state.rev,
-              error: makeRpcError(ERROR_CODES.INVALID_ARGUMENT, 'Spark project directory escapes sandbox root'),
-              snapshot: this._buildSnapshot(),
-            };
-          }
-          const entries = fs.readdirSync(verifiedDir, { withFileTypes: true });
+          if (normalizePathForCompare(verifiedDir) !== normalizePathForCompare(realDir) || !fs.statSync(verifiedDir).isDirectory()) return errRes(ERROR_CODES.PROJECT_SCOPE_CONFLICT, 'Spark project directory identity mismatch');
+          if (this._isPrivate(verifiedDir)) return errRes(ERROR_CODES.INVALID_ARGUMENT, BLOCKED_PATH_MSG);
+          if (this.sandboxMode && !isPathInsideDir(fs.realpathSync(this.sandboxRoot), verifiedDir, false)) return errRes(ERROR_CODES.INVALID_ARGUMENT, 'Spark project directory escapes sandbox root');
           const files = [];
-          for (const ent of entries) {
+          for (const ent of fs.readdirSync(verifiedDir, { withFileTypes: true })) {
             const nm = ent.name;
             if (!nm || nm.startsWith('.') || nm === 'node_modules' || nm === '__pycache__') continue;
-            const ext = path.extname(nm).toLowerCase();
-            if (ext === '.pem' || ext === '.key') continue;
-            let size = 0;
-            let updatedAt = 0;
-            let isDir = ent.isDirectory();
+            const full = path.join(verifiedDir, nm);
+            if (this._isPrivate(full)) continue;
+            let size = 0, updatedAt = 0, isDir = ent.isDirectory();
             try {
-              const full = path.join(verifiedDir, nm);
               const lst = fs.lstatSync(full);
               if (lst.isSymbolicLink()) continue;
-              isDir = lst.isDirectory();
-              size = isDir ? 0 : lst.size;
-              updatedAt = Math.trunc(lst.mtimeMs || 0);
-            } catch {
-              continue;
-            }
+              isDir = lst.isDirectory(); size = isDir ? 0 : lst.size; updatedAt = Math.trunc(lst.mtimeMs || 0);
+            } catch { continue; }
             files.push({ name: nm, isDir, size, updatedAt });
           }
-          files.sort((a, b) => {
-            if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
-            return b.updatedAt - a.updatedAt || a.name.localeCompare(b.name, 'zh-CN');
-          });
-          return {
-            ok: true,
-            rev: this._state.rev,
-            result: {
-              sparkProjectId: pid,
-              projectName: proj.name,
-              totalCount: files.length,
-              files: files.slice(0, 40),
-            },
-            snapshot: this._buildSnapshot(),
-          };
-        } catch {
-          return {
-            ok: false,
-            rev: this._state.rev,
-            error: makeRpcError(ERROR_CODES.NOT_FOUND, 'Unable to read Spark project directory'),
-            snapshot: this._buildSnapshot(),
-          };
-        }
+          files.sort((a, b) => (a.isDir !== b.isDir ? (a.isDir ? -1 : 1) : b.updatedAt - a.updatedAt || a.name.localeCompare(b.name, 'zh-CN')));
+          return { ok: true, rev: this._state.rev, result: { sparkProjectId: pid, projectName: proj.name, totalCount: files.length, files: files.slice(0, 40) }, snapshot: this._buildSnapshot() };
+        } catch { return errRes(ERROR_CODES.NOT_FOUND, 'Unable to read Spark project directory'); }
       }
-
       case 'import-spark-file': {
-        const pid = payload.sparkProjectId;
-        const proj = (this._state.sparkProjects || []).find((p) => p.id === pid);
-        const scopeRec = proj ? this._state.projectScopes?.[proj.scopeRef] : null;
-        const realDir = scopeRec?.realPath || '';
-        if (!proj || !scopeRec || !realDir) {
-          return {
-            ok: false,
-            rev: this._state.rev,
-            error: makeRpcError(ERROR_CODES.NOT_FOUND, 'Spark project directory not found'),
-            snapshot: this._buildSnapshot(),
-          };
+        const rawSrcPath = typeof (payload.sourcePath ?? payload.filePath) === 'string' ? String(payload.sourcePath ?? payload.filePath).trim() : '';
+        const pickToken = typeof payload.pickToken === 'string' ? payload.pickToken.trim() : '';
+        const tok = pickToken ? this._consumePickFileToken(pickToken) : null;
+        if (!tok) {
+          if (!rawSrcPath || hasControlChars(rawSrcPath) || isBlockedUncPath(rawSrcPath) || this._isPrivate(rawSrcPath)) return errRes(ERROR_CODES.INVALID_ARGUMENT, BLOCKED_PATH_MSG);
+          let realSrc = '';
+          try {
+            const lst = fs.lstatSync(rawSrcPath);
+            if (lst.isSymbolicLink() || !lst.isFile()) return errRes(ERROR_CODES.INVALID_ARGUMENT, BLOCKED_PATH_MSG);
+            realSrc = fs.realpathSync(rawSrcPath);
+          } catch { return errRes(ERROR_CODES.INVALID_ARGUMENT, BLOCKED_PATH_MSG); }
+          if (!realSrc || isBlockedUncPath(realSrc) || this._isPrivate(realSrc)) return errRes(ERROR_CODES.INVALID_ARGUMENT, BLOCKED_PATH_MSG);
         }
-        if (!this._isScopeDirectoryCurrent(scopeRec)) {
-          return {
-            ok: false,
-            rev: this._state.rev,
-            error: makeRpcError(ERROR_CODES.PROJECT_SCOPE_CONFLICT, 'Spark project directory identity changed or is outside allowed root'),
-            snapshot: this._buildSnapshot(),
-          };
-        }
-        const rawFileName = typeof payload.fileName === 'string' ? payload.fileName.trim() : '';
-        const nameCheck = validateSparkBoxName(rawFileName);
-        if (!nameCheck.ok) {
-          return {
-            ok: false,
-            rev: this._state.rev,
-            error: makeRpcError(ERROR_CODES.INVALID_ARGUMENT, nameCheck.error || 'Invalid file name'),
-            snapshot: this._buildSnapshot(),
-          };
-        }
-        const safeName = nameCheck.name;
-        const ext = path.extname(safeName).toLowerCase();
-        if (BLOCKED_SPARK_IMPORT_EXTS.has(ext) || safeName.toLowerCase().startsWith('.env')) {
-          return {
-            ok: false,
-            rev: this._state.rev,
-            error: makeRpcError(ERROR_CODES.INVALID_ARGUMENT, `Blocked unsafe file type: ${ext || safeName}`),
-            snapshot: this._buildSnapshot(),
-          };
-        }
-        if (typeof payload.base64Data !== 'string') {
-          return {
-            ok: false,
-            rev: this._state.rev,
-            error: makeRpcError(ERROR_CODES.INVALID_ARGUMENT, 'base64Data must be a base64 string'),
-            snapshot: this._buildSnapshot(),
-          };
-        }
-        // 在 Buffer.from 前预检 Base64 长度上限、合法字符集与解码大小，防内存放大与畸形编码
+        if (typeof payload.base64Data !== 'string') return errRes(ERROR_CODES.INVALID_ARGUMENT, 'base64Data must be a base64 string');
         const rawB64 = payload.base64Data.trim();
-        if (rawB64.length > MAX_SPARK_IMPORT_BASE64_CHARS) {
-          return {
-            ok: false,
-            rev: this._state.rev,
-            error: makeRpcError(ERROR_CODES.LIMIT_EXCEEDED, 'Imported file base64 payload exceeds 8 MB limit'),
-            snapshot: this._buildSnapshot(),
-          };
-        }
-        if (rawB64.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(rawB64)) {
-          return {
-            ok: false,
-            rev: this._state.rev,
-            error: makeRpcError(ERROR_CODES.INVALID_ARGUMENT, 'base64Data contains invalid base64 characters or padding'),
-            snapshot: this._buildSnapshot(),
-          };
-        }
+        if (rawB64.length > MAX_SPARK_IMPORT_BASE64_CHARS) return errRes(ERROR_CODES.LIMIT_EXCEEDED, 'Imported file base64 payload exceeds 8 MB limit');
+        if (rawB64.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(rawB64)) return errRes(ERROR_CODES.INVALID_ARGUMENT, 'base64Data contains invalid base64 characters or padding');
         const padLen = rawB64.endsWith('==') ? 2 : rawB64.endsWith('=') ? 1 : 0;
-        const estimatedBytes = rawB64.length === 0 ? 0 : (rawB64.length / 4) * 3 - padLen;
-        if (estimatedBytes > MAX_SPARK_IMPORT_FILE_BYTES) {
-          return {
-            ok: false,
-            rev: this._state.rev,
-            error: makeRpcError(ERROR_CODES.LIMIT_EXCEEDED, 'Imported file exceeds 8 MB limit'),
-            snapshot: this._buildSnapshot(),
-          };
-        }
+        if ((rawB64.length === 0 ? 0 : (rawB64.length / 4) * 3 - padLen) > MAX_SPARK_IMPORT_FILE_BYTES) return errRes(ERROR_CODES.LIMIT_EXCEEDED, 'Imported file exceeds 8 MB limit');
         const buf = Buffer.from(rawB64, 'base64');
-        if (buf.length > MAX_SPARK_IMPORT_FILE_BYTES) {
-          return {
-            ok: false,
-            rev: this._state.rev,
-            error: makeRpcError(ERROR_CODES.LIMIT_EXCEEDED, 'Imported file exceeds 8 MB limit'),
-            snapshot: this._buildSnapshot(),
-          };
-        }
-        let tmpPath = '';
-        let tmpCreated = false;
-        let renamed = false;
-        try {
-          const verifiedDir = fs.realpathSync(realDir);
-          if (
-            normalizePathForCompare(verifiedDir) !== normalizePathForCompare(realDir) ||
-            !fs.statSync(verifiedDir).isDirectory()
-          ) {
-            return {
-              ok: false,
-              rev: this._state.rev,
-              error: makeRpcError(ERROR_CODES.PROJECT_SCOPE_CONFLICT, 'Spark project directory identity mismatch'),
-              snapshot: this._buildSnapshot(),
-            };
-          }
-          if (this.sandboxMode && !isPathInsideDir(fs.realpathSync(this.sandboxRoot), verifiedDir, false)) {
-            return {
-              ok: false,
-              rev: this._state.rev,
-              error: makeRpcError(ERROR_CODES.INVALID_ARGUMENT, 'Spark project directory escapes sandbox root'),
-              snapshot: this._buildSnapshot(),
-            };
-          }
-          const stem = ext ? safeName.slice(0, safeName.length - ext.length) : safeName;
-          const pickTarget = () => {
-            for (let attempt = 0; attempt < 50; attempt++) {
-              let candidate = safeName;
-              if (attempt > 0) {
-                const suffix = `-${attempt + 1}`;
-                const maxStemLen = MAX_BOX_NAME_LEN - suffix.length - ext.length;
-                const trimmedStem = maxStemLen > 0 ? stem.slice(0, maxStemLen).replace(/[. ]+$/, '') : '';
-                candidate = `${trimmedStem || 'file'}${suffix}${ext}`;
-              }
-              if (!validateSparkBoxName(candidate).ok) continue;
-              const full = path.join(verifiedDir, candidate);
-              if (!isPathInsideDir(verifiedDir, full, false)) {
-                return { escaped: true };
-              }
-              try {
-                fs.lstatSync(full);
-                continue;
-              } catch (statErr) {
-                if (statErr && statErr.code === 'ENOENT') {
-                  return { candidate, full };
-                }
-                throw statErr;
-              }
-            }
-            return null;
-          };
-
-          const target = pickTarget();
-          if (target && target.escaped) {
-            return {
-              ok: false,
-              rev: this._state.rev,
-              error: makeRpcError(ERROR_CODES.INVALID_ARGUMENT, 'Target path escapes Spark workspace'),
-              snapshot: this._buildSnapshot(),
-            };
-          }
-          if (!target) {
-            return {
-              ok: false,
-              rev: this._state.rev,
-              error: makeRpcError(ERROR_CODES.LIMIT_EXCEEDED, 'Too many conflicting file names in folder'),
-              snapshot: this._buildSnapshot(),
-            };
-          }
-
-          tmpPath = path.join(verifiedDir, `.ag-spark-import-${process.pid}-${crypto.randomBytes(6).toString('hex')}.tmp`);
-          if (!isPathInsideDir(verifiedDir, tmpPath, false)) {
-            return {
-              ok: false,
-              rev: this._state.rev,
-              error: makeRpcError(ERROR_CODES.INVALID_ARGUMENT, 'Temporary path escapes Spark workspace'),
-              snapshot: this._buildSnapshot(),
-            };
-          }
-          const fd = fs.openSync(tmpPath, 'wx', 0o600);
-          tmpCreated = true;
-          try {
-            fs.writeFileSync(fd, buf);
-            fs.fsyncSync(fd);
-          } finally {
-            fs.closeSync(fd);
-          }
-
-          if (!this._isScopeDirectoryCurrent(scopeRec)) {
-            return {
-              ok: false,
-              rev: this._state.rev,
-              error: makeRpcError(ERROR_CODES.PROJECT_SCOPE_CONFLICT, 'Spark project directory changed during import'),
-              snapshot: this._buildSnapshot(),
-            };
-          }
-          let finalTarget = target;
-          try {
-            fs.lstatSync(finalTarget.full);
-            finalTarget = pickTarget();
-          } catch (statErr) {
-            if (!statErr || statErr.code !== 'ENOENT') throw statErr;
-          }
-          if (!finalTarget || finalTarget.escaped) {
-            return {
-              ok: false,
-              rev: this._state.rev,
-              error: makeRpcError(
-                finalTarget?.escaped ? ERROR_CODES.INVALID_ARGUMENT : ERROR_CODES.LIMIT_EXCEEDED,
-                finalTarget?.escaped ? 'Target path escapes Spark workspace' : 'Too many conflicting file names in folder'
-              ),
-              snapshot: this._buildSnapshot(),
-            };
-          }
-          fs.renameSync(tmpPath, finalTarget.full);
-          renamed = true;
-          return {
-            ok: true,
-            rev: this._state.rev,
-            result: {
-              sparkProjectId: pid,
-              fileName: finalTarget.candidate,
-              size: buf.length,
-            },
-            snapshot: this._buildSnapshot(),
-          };
-        } catch (err) {
-          return {
-            ok: false,
-            rev: this._state.rev,
-            error: makeRpcError(ERROR_CODES.PERSISTENCE_FAILED, String(err?.message || 'Failed to import file')),
-            snapshot: this._buildSnapshot(),
-          };
-        } finally {
-          if (tmpCreated && !renamed && tmpPath) {
-            try { fs.unlinkSync(tmpPath); } catch {}
-          }
-        }
+        if (buf.length > MAX_SPARK_IMPORT_FILE_BYTES) return errRes(ERROR_CODES.LIMIT_EXCEEDED, 'Imported file exceeds 8 MB limit');
+        return this._writeSparkImportBuffer(payload.sparkProjectId, typeof payload.fileName === 'string' ? payload.fileName.trim() : '', buf);
       }
 
       case 'unlink-spark-project': {
@@ -3824,6 +3330,10 @@ export class SidebarStudioService {
           sparkProjectId = proj.id;
           placement = { kind: 'spark', sparkProjectId: proj.id };
           scopeRef = proj.scopeRef;
+          const sc = this._state.projectScopes?.[scopeRef];
+          if (this._isScopePathBlocked(sc?.realPath, sc)) {
+            return { ok: false, rev: this._state.rev, error: makeRpcError(ERROR_CODES.INVALID_ARGUMENT, BLOCKED_PATH_MSG), snapshot: this._buildSnapshot() };
+          }
         }
 
         const opId = randomId('op', 6);
@@ -4049,18 +3559,169 @@ export class SidebarStudioService {
         snapshot: this._buildSnapshot(),
       };
     }
+    if (normalized.action === 'check-file-path') {
+      const p = typeof normalized.payload?.path === 'string' ? normalized.payload.path.trim() : '';
+      const deny = () => ({ ok: false, blocked: true, error: makeRpcError(ERROR_CODES.INVALID_ARGUMENT, BLOCKED_PATH_MSG) });
+      if (!p || hasControlChars(p) || isBlockedUncPath(p) || this._isPrivate(p)) return deny();
+      try {
+        const rp = fs.realpathSync(p);
+        if (isBlockedUncPath(rp) || this._isPrivate(rp)) return deny();
+      } catch { return deny(); }
+      return { ok: true, blocked: false, result: { allowed: true } };
+    }
+    if (normalized.action === 'pick-import-files') return this.pickImportFiles(normalized.payload);
     if (normalized.action === 'pick-folder') {
-      if (this.sandboxMode) {
-        return {
-          ok: false,
-          rev: this._state.rev,
-          error: makeRpcError(ERROR_CODES.CAPABILITY_UNAVAILABLE, 'System folder picker is disabled in sandboxMode'),
-          snapshot: this._buildSnapshot(),
-        };
-      }
+      if (this.sandboxMode) return { ok: false, rev: this._state.rev, error: makeRpcError(ERROR_CODES.CAPABILITY_UNAVAILABLE, 'System folder picker is disabled in sandboxMode'), snapshot: this._buildSnapshot() };
       return this.pickFolder(normalized.payload);
     }
     return this._enqueue(() => this._dispatchSerialized(normalized.action, normalized));
+  }
+
+  _issuePickFileToken(realPath) {
+    const now = this._now();
+    for (const [k, v] of this._pickFileTokens) if (v.expiresAt <= now) this._pickFileTokens.delete(k);
+    const token = randomId('pf', 12);
+    this._pickFileTokens.set(token, { realPath, expiresAt: now + SELECTION_TOKEN_TTL_MS });
+    return token;
+  }
+
+  _consumePickFileToken(token) {
+    const rec = this._pickFileTokens.get(token);
+    if (!rec) return null;
+    this._pickFileTokens.delete(token);
+    return rec.expiresAt > this._now() && !this._isPrivate(rec.realPath) ? rec : null;
+  }
+
+  _writeSparkImportBuffer(pid, rawFileName, buf) {
+    const fail = (code, msg) => ({ ok: false, rev: this._state.rev, error: makeRpcError(code, msg), snapshot: this._buildSnapshot() });
+    const proj = (this._state.sparkProjects || []).find((p) => p.id === pid);
+    const scopeRec = proj ? this._state.projectScopes?.[proj.scopeRef] : null;
+    const realDir = scopeRec?.realPath || '';
+    if (!proj || !scopeRec || !realDir) return fail(ERROR_CODES.NOT_FOUND, 'Spark project directory not found');
+    if (!this._isScopeDirectoryCurrent(scopeRec)) return fail(ERROR_CODES.PROJECT_SCOPE_CONFLICT, 'Spark project directory identity changed or is outside allowed root');
+    const nameCheck = validateSparkBoxName(rawFileName);
+    if (!nameCheck.ok) return fail(ERROR_CODES.INVALID_ARGUMENT, nameCheck.error || 'Invalid file name');
+    const safeName = nameCheck.name, ext = path.extname(safeName).toLowerCase();
+    if (BLOCKED_SPARK_IMPORT_EXTS.has(ext) || safeName.toLowerCase().startsWith('.env')) return fail(ERROR_CODES.INVALID_ARGUMENT, `Blocked unsafe file type: ${ext || safeName}`);
+    if (buf.length > MAX_SPARK_IMPORT_FILE_BYTES) return fail(ERROR_CODES.LIMIT_EXCEEDED, 'Imported file exceeds 8 MB limit');
+    let tmpPath = '', tmpCreated = false, renamed = false;
+    try {
+      const verifiedDir = fs.realpathSync(realDir);
+      if (normalizePathForCompare(verifiedDir) !== normalizePathForCompare(realDir) || !fs.statSync(verifiedDir).isDirectory()) return fail(ERROR_CODES.PROJECT_SCOPE_CONFLICT, 'Spark project directory identity mismatch');
+      if (this._isPrivate(verifiedDir) || this._isPrivate(path.join(verifiedDir, safeName))) return fail(ERROR_CODES.INVALID_ARGUMENT, BLOCKED_PATH_MSG);
+      if (this.sandboxMode && !isPathInsideDir(fs.realpathSync(this.sandboxRoot), verifiedDir, false)) return fail(ERROR_CODES.INVALID_ARGUMENT, 'Spark project directory escapes sandbox root');
+      const stem = ext ? safeName.slice(0, safeName.length - ext.length) : safeName;
+      const pickTarget = () => {
+        for (let attempt = 0; attempt < 50; attempt++) {
+          let candidate = safeName;
+          if (attempt > 0) {
+            const suffix = `-${attempt + 1}`, maxStemLen = MAX_BOX_NAME_LEN - suffix.length - ext.length;
+            candidate = `${(maxStemLen > 0 ? stem.slice(0, maxStemLen).replace(/[. ]+$/, '') : '') || 'file'}${suffix}${ext}`;
+          }
+          if (!validateSparkBoxName(candidate).ok) continue;
+          const full = path.join(verifiedDir, candidate);
+          if (!isPathInsideDir(verifiedDir, full, false)) return { escaped: true };
+          try { fs.lstatSync(full); continue; } catch (e) { if (e?.code === 'ENOENT') return { candidate, full }; throw e; }
+        }
+        return null;
+      };
+      const target = pickTarget();
+      if (target?.escaped) return fail(ERROR_CODES.INVALID_ARGUMENT, 'Target path escapes Spark workspace');
+      if (!target) return fail(ERROR_CODES.LIMIT_EXCEEDED, 'Too many conflicting file names in folder');
+      tmpPath = path.join(verifiedDir, `.ag-spark-import-${process.pid}-${crypto.randomBytes(6).toString('hex')}.tmp`);
+      if (!isPathInsideDir(verifiedDir, tmpPath, false)) return fail(ERROR_CODES.INVALID_ARGUMENT, 'Temporary path escapes Spark workspace');
+      const fd = fs.openSync(tmpPath, 'wx', 0o600);
+      tmpCreated = true;
+      try { fs.writeFileSync(fd, buf); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      if (!this._isScopeDirectoryCurrent(scopeRec)) return fail(ERROR_CODES.PROJECT_SCOPE_CONFLICT, 'Spark project directory changed during import');
+      let finalTarget = target;
+      try { fs.lstatSync(finalTarget.full); finalTarget = pickTarget(); } catch (e) { if (e?.code !== 'ENOENT') throw e; }
+      if (!finalTarget || finalTarget.escaped) return fail(finalTarget?.escaped ? ERROR_CODES.INVALID_ARGUMENT : ERROR_CODES.LIMIT_EXCEEDED, finalTarget?.escaped ? 'Target path escapes Spark workspace' : 'Too many conflicting file names in folder');
+      fs.renameSync(tmpPath, finalTarget.full);
+      renamed = true;
+      return { ok: true, rev: this._state.rev, result: { sparkProjectId: pid, fileName: finalTarget.candidate, size: buf.length }, snapshot: this._buildSnapshot() };
+    } catch (err) {
+      return fail(ERROR_CODES.PERSISTENCE_FAILED, String(err?.message || 'Failed to import file'));
+    } finally {
+      if (tmpCreated && !renamed && tmpPath) try { fs.unlinkSync(tmpPath); } catch {}
+    }
+  }
+
+  async pickImportFiles(params = {}) {
+    if (this.sandboxMode && !this._pickFilesImpl) return { ok: false, error: makeRpcError(ERROR_CODES.CAPABILITY_UNAVAILABLE, 'System file picker is disabled in sandboxMode') };
+    const sparkProjectId = typeof params?.sparkProjectId === 'string' ? params.sparkProjectId.trim() : '';
+    const isSpark = params?.mode === 'spark' || Boolean(sparkProjectId);
+    const maxBytes = isSpark ? MAX_SPARK_IMPORT_FILE_BYTES : MAX_PICK_ATTACHMENT_BYTES;
+    const maxFiles = isSpark ? 20 : 6;
+    const safeTitle = (typeof params?.title === 'string' && params.title.trim() ? params.title.trim() : (isSpark ? 'Import Files' : 'Attach Files')).replace(/[\u0000-\u001f]/g, '').slice(0, 120);
+    const env = { ...process.env, AG_PRISM_PICK_TITLE: safeTitle };
+    let pickedPaths = [];
+    try {
+      if (this._pickFilesImpl) {
+        const res = await this._pickFilesImpl(params);
+        pickedPaths = Array.isArray(res) ? res : (typeof res === 'string' && res ? [res] : []);
+      } else if (this._platform === 'darwin') {
+        const { stdout } = await this._execFile('/usr/bin/osascript', ['-e', MAC_PICK_FILES_AS], { env, timeout: 120000 });
+        pickedPaths = String(stdout || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      } else if (this._platform === 'win32') {
+        const watcherExe = resolveWindowsWatcherExePath(this._hasExplicitWatcherExe ? { watcherExePath: this._watcherExePath } : { env });
+        if (!watcherExe) return { ok: false, manualRequired: true, error: makeRpcError(ERROR_CODES.CAPABILITY_UNAVAILABLE, 'File picker unavailable') };
+        const { stdout } = await this._execFile(watcherExe, ['--pick-file', '--base64', '--title', safeTitle], { env, windowsHide: true, timeout: 120000 });
+        pickedPaths = String(stdout || '').split(/\r?\n/).map((l) => decodeBase64Utf8Path(l)).filter(Boolean);
+      } else {
+        try {
+          const { stdout } = await this._execFile('zenity', ['--file-selection', '--multiple', '--separator=\n', '--title', safeTitle], { env, timeout: 120000 });
+          pickedPaths = String(stdout || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        } catch (zErr) {
+          if (zErr?.code === 1) return { ok: true, canceled: true, files: [], imported: [], blockedCount: 0 };
+          const { stdout } = await this._execFile('kdialog', ['--getopenfilename', os.homedir(), '--multiple', '--separate-output', '--title', safeTitle], { env, timeout: 120000 });
+          pickedPaths = String(stdout || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        }
+      }
+    } catch (err) {
+      const msg = String(err?.stderr || err?.message || '');
+      if (msg.includes('-128') || msg.toLowerCase().includes('user canceled')) return { ok: true, canceled: true, files: [], imported: [], blockedCount: 0 };
+      return { ok: false, error: makeRpcError(ERROR_CODES.CAPABILITY_UNAVAILABLE, String(err?.message || 'File picker failed')) };
+    }
+    if (pickedPaths.length === 0) return { ok: true, canceled: true, files: [], imported: [], blockedCount: 0 };
+    const files = [], imported = [];
+    let blockedCount = 0;
+    for (const raw of pickedPaths.slice(0, maxFiles)) {
+      const p = typeof raw === 'string' ? raw.trim() : '';
+      if (!p || hasControlChars(p) || isBlockedUncPath(p) || this._isPrivate(p)) { blockedCount += 1; continue; }
+      let realPath = '';
+      try {
+        const lst = fs.lstatSync(p);
+        if (lst.isSymbolicLink() || !lst.isFile()) { blockedCount += 1; continue; }
+        realPath = fs.realpathSync(p);
+      } catch { blockedCount += 1; continue; }
+      if (!realPath || isBlockedUncPath(realPath) || this._isPrivate(realPath)) { blockedCount += 1; continue; }
+      const name = path.basename(realPath), ext = path.extname(name).toLowerCase();
+      if (name.toLowerCase().startsWith('.env') || (isSpark && BLOCKED_SPARK_IMPORT_EXTS.has(ext))) { blockedCount += 1; continue; }
+      let buf = null, fd = null;
+      try {
+        fd = fs.openSync(realPath, 'r');
+        const st = fs.fstatSync(fd);
+        if (!st.isFile() || st.size > maxBytes || fs.realpathSync(p) !== realPath || this._isPrivate(realPath)) { blockedCount += 1; continue; }
+        buf = Buffer.alloc(st.size);
+        let off = 0;
+        while (off < st.size) { const n = fs.readSync(fd, buf, off, st.size - off, off); if (n <= 0) break; off += n; }
+        if (off !== st.size) buf = buf.subarray(0, off);
+      } catch { blockedCount += 1; continue; } finally { if (fd !== null) try { fs.closeSync(fd); } catch {} }
+      if (sparkProjectId) {
+        const w = await this._enqueue(() => this._writeSparkImportBuffer(sparkProjectId, name, buf));
+        if (w?.ok && w.result?.fileName) { imported.push(w.result.fileName); files.push({ name: w.result.fileName, size: buf.length }); }
+        else blockedCount += 1;
+      } else {
+        const mimeType = PICK_MIME_BY_EXT[ext] || (PICK_TEXT_EXT_RE.test(name) ? 'text/plain' : 'application/octet-stream');
+        const isImage = mimeType.startsWith('image/'), isText = !isImage && (mimeType.startsWith('text/') || PICK_TEXT_EXT_RE.test(name));
+        files.push({
+          name, mimeType, size: buf.length, isImage, pickToken: this._issuePickFileToken(realPath),
+          ...(isText ? { textContent: buf.toString('utf8') } : { base64Data: buf.toString('base64') }),
+        });
+      }
+    }
+    return { ok: true, canceled: false, files, imported, blockedCount };
   }
 
   async handleAction(action, params = {}) {
@@ -4083,102 +3744,66 @@ export class SidebarStudioService {
       if (!isBlockedUncPath(candidateInitDir)) {
         try {
           const resolved = fs.realpathSync(candidateInitDir);
-          if (!isBlockedUncPath(resolved) && fs.statSync(resolved).isDirectory()) safeInitDir = resolved;
-        } catch {
-          safeInitDir = '';
-        }
+          if (!isBlockedUncPath(resolved) && !this._isPrivate(resolved) && fs.statSync(resolved).isDirectory()) safeInitDir = resolved;
+        } catch { safeInitDir = ''; }
       }
     }
-
-    const env = {
-      ...process.env,
-      AG_PRISM_PICK_TITLE: safeTitle,
-      AG_PRISM_PICK_INIT_DIR: safeInitDir,
-    };
+    const env = { ...process.env, AG_PRISM_PICK_TITLE: safeTitle, AG_PRISM_PICK_INIT_DIR: safeInitDir };
+    const retPick = (p) => (!p ? { ok: true, canceled: true, path: null } : this._isPrivate(p) ? { ok: false, blocked: true, error: BLOCKED_PATH_MSG } : { ok: true, canceled: false, path: p });
 
     try {
       if (this._platform === 'win32') {
-        const watcherExe = resolveWindowsWatcherExePath(
-          this._hasExplicitWatcherExe ? { watcherExePath: this._watcherExePath } : { env }
-        );
-        if (!watcherExe) {
-          return {
-            ok: false,
-            manualRequired: true,
-            code: 'manual-input-required',
-            error: 'manual-input-required',
-          };
-        }
+        const watcherExe = resolveWindowsWatcherExePath(this._hasExplicitWatcherExe ? { watcherExePath: this._watcherExePath } : { env });
+        if (!watcherExe) return { ok: false, manualRequired: true, code: 'manual-input-required', error: 'manual-input-required' };
         const pickArgs = ['--pick-folder', '--base64', '--title', safeTitle];
         if (safeInitDir) pickArgs.push('--initial-dir', safeInitDir);
         const { stdout } = await this._execFile(watcherExe, pickArgs, { env, windowsHide: true, timeout: 120000 });
-        const picked = decodeBase64Utf8Path(stdout);
-        return picked ? { ok: true, canceled: false, path: picked } : { ok: true, canceled: true, path: null };
+        return retPick(decodeBase64Utf8Path(stdout));
       }
 
       if (this._platform === 'darwin') {
-        const { stdout } = await this._execFile(
-          '/usr/bin/osascript',
-          ['-e', MAC_PICK_FOLDER_AS],
-          { env, timeout: 120000 }
-        );
-        const picked = String(stdout || '').trim();
-        return picked ? { ok: true, canceled: false, path: picked } : { ok: true, canceled: true, path: null };
+        const { stdout } = await this._execFile('/usr/bin/osascript', ['-e', MAC_PICK_FOLDER_AS], { env, timeout: 120000 });
+        return retPick(String(stdout || '').trim());
       }
 
       try {
         const zArgs = ['--file-selection', '--directory', '--title', safeTitle];
         if (safeInitDir) zArgs.push('--filename', safeInitDir.endsWith('/') ? safeInitDir : `${safeInitDir}/`);
         const { stdout } = await this._execFile('zenity', zArgs, { env, timeout: 120000 });
-        const picked = String(stdout || '').trim();
-        return picked ? { ok: true, canceled: false, path: picked } : { ok: true, canceled: true, path: null };
+        return retPick(String(stdout || '').trim());
       } catch (zErr) {
-        if (zErr && zErr.code === 1) {
-          return { ok: true, canceled: true, path: null };
-        }
-        const { stdout } = await this._execFile(
-          'kdialog',
-          ['--getexistingdirectory', safeInitDir || os.homedir(), '--title', safeTitle],
-          { env, timeout: 120000 }
-        );
-        const picked = String(stdout || '').trim();
-        return picked ? { ok: true, canceled: false, path: picked } : { ok: true, canceled: true, path: null };
+        if (zErr && zErr.code === 1) return { ok: true, canceled: true, path: null };
+        const { stdout } = await this._execFile('kdialog', ['--getexistingdirectory', safeInitDir || os.homedir(), '--title', safeTitle], { env, timeout: 120000 });
+        return retPick(String(stdout || '').trim());
       }
     } catch (err) {
       const msg = String(err?.stderr || err?.message || '');
-      if (msg.includes('-128') || msg.toLowerCase().includes('user canceled')) {
-        return { ok: true, canceled: true, path: null };
-      }
+      if (msg.includes('-128') || msg.toLowerCase().includes('user canceled')) return { ok: true, canceled: true, path: null };
       return { ok: false, error: sbMsg('pickFolderFailed', lang, { detail: err?.message || err }) };
     }
   }
 
   async revealFolder(params = {}) {
-    if (this.sandboxMode) {
-      return { ok: false, error: makeRpcError(ERROR_CODES.CAPABILITY_UNAVAILABLE, 'System revealFolder is forbidden in sandboxMode') };
-    }
+    if (this.sandboxMode) return { ok: false, error: makeRpcError(ERROR_CODES.CAPABILITY_UNAVAILABLE, 'System revealFolder is forbidden in sandboxMode') };
     const lang = this._resolveLang(params);
     const fail = (k, p) => ({ ok: false, error: sbMsg(k, lang, p) });
     const rawPath = params?.path;
-    if (typeof rawPath !== 'string' || !rawPath.trim() || rawPath.length > MAX_PATH_LEN || rawPath.includes('\0') || isBlockedUncPath(rawPath)) {
-      return fail('invalidDirPath');
-    }
+    if (typeof rawPath !== 'string' || !rawPath.trim() || rawPath.length > MAX_PATH_LEN || rawPath.includes('\0') || isBlockedUncPath(rawPath)) return fail('invalidDirPath');
     const candidatePath = path.resolve(rawPath.trim());
     if (isBlockedUncPath(candidatePath)) return fail('invalidDirPath');
+    if (this._isPrivate(candidatePath)) return { ok: false, blocked: true, error: BLOCKED_PATH_MSG };
     let realPath;
     try {
       realPath = fs.realpathSync(candidatePath);
+      if (this._isPrivate(realPath)) return { ok: false, blocked: true, error: BLOCKED_PATH_MSG };
       if (isBlockedUncPath(realPath) || !fs.statSync(realPath).isDirectory()) return fail('notValidDirectory');
     } catch { return fail('dirNotFoundOrInaccessible'); }
     try {
       if (process.platform === 'win32') {
-        try {
-          await this._execFile('explorer.exe', [realPath], { windowsHide: false, timeout: 15000 });
-        } catch (expErr) {
-          if (expErr && expErr.code !== 1) throw expErr;
-        }
+        try { await this._execFile('explorer.exe', [realPath], { windowsHide: false, timeout: 15000 }); }
+        catch (expErr) { if (expErr && expErr.code !== 1) throw expErr; }
       } else if (process.platform === 'darwin') {
-        await this._execFile('/usr/bin/open', [realPath], { timeout: 15000 });
+        await this._execFile('/usr/bin/open', ['--', realPath], { timeout: 15000 });
       } else {
         await this._execFile('xdg-open', [realPath], { timeout: 15000 });
       }
@@ -4197,6 +3822,7 @@ export class SidebarStudioService {
       // 忽略已排空任务的尾部异常
     }
     this._selectionTokens.clear();
+    this._pickFileTokens.clear();
     this._wslChallenges.clear();
     this._pendingMessageBodies.clear();
     this._releaseWriterLock();

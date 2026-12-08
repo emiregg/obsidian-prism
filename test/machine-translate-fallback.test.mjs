@@ -305,7 +305,37 @@ test('1) HTTPS allowlist (anti-SSRF), exact 9-locale Bing/GTX maps & safe Bing b
   assert.equal(rebuilt, longText, 'Reassembled Bing chunks must match source text verbatim');
 });
 
-test('1b) Bing fallback keeps UTF-16 surrogate pairs & boundary whitespace strictly within 900-unit budget', async () => {
+function enableRemoteOutboundForTest(t) {
+  const prev = process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+  process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = '1';
+  t.after(() => {
+    if (prev === undefined) delete process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+    else process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = prev;
+  });
+}
+
+test('1a) MachineTranslateClient fails closed with offline_loopback_only by default without remote outbound opt-in', async () => {
+  const prev = process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+  delete process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+  const client = new MachineTranslateClient({
+    getProxyMode: () => 'direct',
+    minIntervalMs: 0,
+    sendRequest: async () => { throw new Error('must not be called offline'); },
+  });
+  try {
+    assert.deepEqual(await client.planRoutes(null), []);
+    await assert.rejects(() => client.translateBatch('Hello world'), /offline_loopback_only/);
+    const diag = await client.diagnose();
+    assert.equal(diag.ok, false);
+    assert.equal(diag.reason, 'offline_loopback_only');
+  } finally {
+    client.dispose();
+    if (prev !== undefined) process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = prev;
+  }
+});
+
+test('1b) Bing fallback keeps UTF-16 surrogate pairs & boundary whitespace strictly within 900-unit budget', async (t) => {
+  enableRemoteOutboundForTest(t);
   const posted = [];
   const client = new MachineTranslateClient({
     getProxyMode: () => 'direct',
@@ -337,7 +367,8 @@ test('1b) Bing fallback keeps UTF-16 surrogate pairs & boundary whitespace stric
   }
 });
 
-test('1c) Empty Google output falls back to Bing, incomplete Bing reply fails route & blank input makes 0 requests', async () => {
+test('1c) Empty Google output falls back to Bing, incomplete Bing reply fails route & blank input makes 0 requests', async (t) => {
+  enableRemoteOutboundForTest(t);
   for (const bingText of [undefined, '', ' \t', 'translated second part']) {
     const posted = [];
     const client = new MachineTranslateClient({
@@ -377,7 +408,8 @@ test('1c) Empty Google output falls back to Bing, incomplete Bing reply fails ro
   }
 });
 
-test('2) google:proxy 429 cools down only google:proxy, seamlessly falls back to bing:proxy, caches Bing token, handles 205 refresh & chunks >900 chars', async () => {
+test('2) google:proxy 429 cools down only google:proxy, seamlessly falls back to bing:proxy, caches Bing token, handles 205 refresh & chunks >900 chars', async (t) => {
+  enableRemoteOutboundForTest(t);
   const tmpDir = mkTempDir('prism-mt-fb-bing-');
   let now = 1_700_000_000_000;
   const routeCalls = [];
@@ -478,7 +510,8 @@ test('2) google:proxy 429 cools down only google:proxy, seamlessly falls back to
   }
 });
 
-test('3) proxyMode auto fails over to direct when proxy exits 429; custom never bypasses proxy; direct skips proxy', async () => {
+test('3) proxyMode auto fails over to direct when proxy exits 429; custom never bypasses proxy; direct skips proxy', async (t) => {
+  enableRemoteOutboundForTest(t);
   const tmpDir = mkTempDir('prism-mt-fb-modes-');
   const seen = [];
 
@@ -565,7 +598,8 @@ test('3) proxyMode auto fails over to direct when proxy exits 429; custom never 
   }
 });
 
-test('4) Throttle queue caps concurrency and spacing; machine cooldowns have 0 impact on AI translation', async () => {
+test('4) Throttle queue caps concurrency and spacing; machine cooldowns have 0 impact on AI translation', async (t) => {
+  enableRemoteOutboundForTest(t);
   const tmpDir = mkTempDir('prism-mt-throttle-');
   let activeMt = 0;
   let peakMt = 0;
@@ -637,7 +671,8 @@ test('4) Throttle queue caps concurrency and spacing; machine cooldowns have 0 i
   }
 });
 
-test('5) diagnose({ mode: "machine" }) reports winning route and clear 429 prefix when all routes rate-limited', async () => {
+test('5) diagnose({ mode: "machine" }) reports winning route and clear 429 prefix when all routes rate-limited', async (t) => {
+  enableRemoteOutboundForTest(t);
   const tmpDir = mkTempDir('prism-mt-diag-');
   try {
     let scenario = 'bing_proxy_ok';

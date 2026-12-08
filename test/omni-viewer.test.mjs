@@ -1413,8 +1413,8 @@ test('WO-MAIN-001C: omni-client pre-paints dark overlay against white flash & wo
   assert.equal(env.htmlEl.style.getPropertyValue('--wb-font-sans'), "'Google Sans', sans-serif");
 });
 
-test('Battle 3: strict HTML sandbox="allow-scripts", srcdoc CSP meta, /sandbox-init fail-closed, SVG light/dark checker & XSS strip, and full 8+1 locales (0 CJK in non-CJK)', async () => {
-  // 1. HTML iframe sandbox MUST strictly equal 'allow-scripts' + referrerpolicy='no-referrer' + sandbox badge
+test('Battle 3: strict offline inert HTML sandbox="", srcdoc CSP meta, /sandbox-init fail-closed, SVG light/dark checker & XSS strip, and full 8+1 locales (0 CJK in non-CJK)', async () => {
+  // 1. Offline HTML iframe sandbox MUST strictly equal '' (inert, no allow-scripts) + referrerpolicy='no-referrer' + sandbox badge
   const htmlFilePage = renderWorkbenchHtml({
     baseUrl: 'http://127.0.0.1:43199',
     token: 'tok-b3-html',
@@ -1446,16 +1446,16 @@ test('Battle 3: strict HTML sandbox="allow-scripts", srcdoc CSP meta, /sandbox-i
 
   const htmlFrame = htmlEnv.stageEl.querySelector('.wb-sandbox-frame');
   assert.ok(htmlFrame);
-  assert.equal(htmlFrame.getAttribute('sandbox'), 'allow-scripts', 'HTML iframe sandbox must strictly equal allow-scripts');
+  assert.equal(htmlFrame.getAttribute('sandbox'), '', 'Offline HTML iframe sandbox must strictly equal empty inert sandbox=""');
   assert.equal(htmlFrame.getAttribute('referrerpolicy'), 'no-referrer', 'HTML iframe must set referrerpolicy="no-referrer"');
-  for (const forbidden of ['allow-same-origin', 'allow-top-navigation', 'allow-popups', 'allow-forms', 'allow-modals']) {
-    assert.equal(htmlFrame.getAttribute('sandbox').includes(forbidden), false, `HTML sandbox must never contain ${forbidden}`);
+  for (const forbidden of ['allow-scripts', 'allow-same-origin', 'allow-top-navigation', 'allow-popups', 'allow-forms', 'allow-modals']) {
+    assert.equal(htmlFrame.getAttribute('sandbox').includes(forbidden), false, `Offline HTML sandbox must never contain ${forbidden}`);
   }
   const htmlBadge = htmlEnv.toolsEl.querySelector('.wb-sandbox-badge');
   assert.ok(htmlBadge, 'HTML toolbar must show sandbox isolation badge');
   assert.equal(htmlBadge.textContent, 'Sandbox Isolated');
 
-  // 2. HTML srcdoc mode injects connect-src 'none'; form-action 'none' CSP meta while keeping raw source unmodified
+  // 2. HTML srcdoc mode injects inert script-src 'none' CSP meta while keeping raw source unmodified
   const rawHtml = '<!doctype html><html><body><div id="a">hi</div><script>window.x=1;</script></body></html>';
   const srcdocPage = renderWorkbenchHtml({
     kind: 'html',
@@ -1466,13 +1466,15 @@ test('Battle 3: strict HTML sandbox="allow-scripts", srcdoc CSP meta, /sandbox-i
   await srcdocEnv.settle();
   const srcdocFrame = srcdocEnv.stageEl.querySelector('.wb-sandbox-frame');
   assert.ok(srcdocFrame);
-  assert.equal(srcdocFrame.getAttribute('sandbox'), 'allow-scripts');
+  assert.equal(srcdocFrame.getAttribute('sandbox'), '');
   assert.equal(srcdocFrame.getAttribute('referrerpolicy'), 'no-referrer');
+  const expectedOfflineSrcdocCsp =
+    "default-src 'none'; script-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
   assert.ok(
-    String(srcdocFrame.srcdoc || '').includes('<meta http-equiv="Content-Security-Policy" content="connect-src \'none\'; form-action \'none\'">'),
-    'srcdoc must inject strict connect-src/form-action CSP meta'
+    String(srcdocFrame.srcdoc || '').includes(`<meta http-equiv="Content-Security-Policy" content="${expectedOfflineSrcdocCsp}">`),
+    'srcdoc must inject tightened offline inert CSP meta with script-src none'
   );
-  assert.ok(String(srcdocFrame.srcdoc || '').includes('<script>window.x=1;</script>'), 'srcdoc must preserve inline script animations');
+  assert.ok(String(srcdocFrame.srcdoc || '').includes('<script>window.x=1;</script>'), 'srcdoc preserves original HTML body inertly under sandbox="" and script-src none');
   const srcdocSourcePane = srcdocEnv.stageEl.querySelector('.wb-source-pane');
   assert.equal(srcdocSourcePane.textContent, rawHtml, 'Source view must preserve original HTML unmodified');
 

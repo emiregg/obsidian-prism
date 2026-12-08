@@ -1,7 +1,11 @@
 // Obsidian Prism 行内 Diff 敏感路径过滤、URI 解析与安全 Unified Diff 解析器（Tier 1）
-import fs from 'node:fs';
 import path from 'node:path';
 import { isBlockedUncPath } from '../../vendor/omni-viewer/omni-server.mjs';
+import {
+  isSensitivePathRuleMatch,
+  isInsideObsidianVaultSync,
+  isUserBlockedPathSync,
+} from '../security/path-guard.mjs';
 
 export const INLINE_DIFF_MAX_URI_LENGTH = 2048;
 export const INLINE_DIFF_MAX_PAYLOAD_BYTES = 16384;
@@ -16,19 +20,6 @@ export const INLINE_DIFF_GIT_MAX_BUFFER = 512 * 1024;
 export const INLINE_DIFF_REV_PARSE_TIMEOUT_MS = 3000;
 export const INLINE_DIFF_GIT_DIFF_TIMEOUT_MS = 4500;
 export const INLINE_DIFF_MAX_GIT_POINTER_BYTES = 4096;
-
-const SENSITIVE_PATH_RULES = JSON.parse(
-  fs.readFileSync(new URL('../../sidecars/daemon/sensitive-path-rules.json', import.meta.url), 'utf8')
-);
-const INLINE_DIFF_SENSITIVE_BASENAMES = new Set(SENSITIVE_PATH_RULES.basenames || []);
-const INLINE_DIFF_SENSITIVE_EXTS = new Set(SENSITIVE_PATH_RULES.extensions || []);
-const INLINE_DIFF_SENSITIVE_DIRS = new Set(SENSITIVE_PATH_RULES.directories || []);
-const INLINE_DIFF_SENSITIVE_SSH_KEYS = new Set(SENSITIVE_PATH_RULES.sshKeyNames || []);
-const INLINE_DIFF_SENSITIVE_SYS_PREFIX_RE = new RegExp(SENSITIVE_PATH_RULES.sysPrefixPattern);
-const INLINE_DIFF_SENSITIVE_SUBPATH_RE = new RegExp(SENSITIVE_PATH_RULES.subpathPattern);
-const INLINE_DIFF_SENSITIVE_SYS_SUFFIXES = Array.isArray(SENSITIVE_PATH_RULES.sysSuffixes)
-  ? SENSITIVE_PATH_RULES.sysSuffixes
-  : [];
 
 export function clampPositiveInt(value, fallback, maxAllowed) {
   const n = Number(value);
@@ -62,110 +53,9 @@ export function hasDotDotPathSegment(rawPath) {
   return parts.some((seg) => seg === '..');
 }
 
-const ARCHIVE_TOPLEVEL_SCRIPT_EXTS = new Set(['.mjs', '.js', '.cmd', '.sh', '.md']);
-const BLOCKED_GEMINI_PLUGIN_SEGMENTS = new Set(['dlc', 'wallpapers', 'module-memory.json', 'module-memory.json.tmp', 'project-partitions.json', 'project-partitions.json.tmp']);
-
-function isBlockedGeminiPluginSubpath(segs, geminiIdx) {
-  const relSegs = segs.slice(geminiIdx + 3).map((seg) => String(seg || '').replace(/[. ]+$/, ''));
-  for (let i = 0; i < relSegs.length; i += 1) {
-    const cur = relSegs[i];
-    if (BLOCKED_GEMINI_PLUGIN_SEGMENTS.has(cur)) return true;
-    if (cur === 'backups' && relSegs[i + 1] === 'snapshots') return true;
-  }
-  return false;
-}
-
-function isAllowedGeminiSubpath(segs, geminiIdx) {
-  if (geminiIdx + 3 >= segs.length) return false;
-  const s1 = segs[geminiIdx + 1];
-  const s2 = segs[geminiIdx + 2];
-  if (s1 === 'config' && s2 === 'plugins') {
-    return !isBlockedGeminiPluginSubpath(segs, geminiIdx);
-  }
-  if (s1 === 'config' && (s2 === 'skills' || s2 === 'rules')) return true;
-  if (s1 === 'antigravity' && (s2 === 'worktrees' || s2 === 'brain')) return true;
-  if (s1 === 'antigravity' && s2 === 'conversations_archive' && segs.length === geminiIdx + 4) {
-    const leaf = String(segs[geminiIdx + 3] || '').replace(/[. ]+$/, '');
-    const ext = path.posix.extname(leaf);
-    if (ext && ARCHIVE_TOPLEVEL_SCRIPT_EXTS.has(ext)) return true;
-  }
-  return false;
-}
-
 export function isSensitiveInlineDiffPath(filePath) {
-  if (typeof filePath !== 'string' || !filePath) return true;
-  let normalized = filePath.replace(/\\/g, '/');
-  while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
-  if (!normalized) return true;
-  const lower = normalized.toLowerCase();
-  const base = path.posix.basename(lower);
-  if (!base) return true;
-  // 防 Windows 末尾点/空格归一化绕过（例如 config.json. / .env ）
-  const cleanBase = base.replace(/[. ]+$/, '');
-  const basesToCheck = cleanBase && cleanBase !== base ? [base, cleanBase] : [base];
-  for (const b of basesToCheck) {
-    if (b.startsWith('.env')) return true;
-    if (b.endsWith('_history')) return true;
-    if (/^obsidian-prism-(?:thought|suggester|wallpaper|sidebar|storage-guard|usage-rollup)/.test(b) && (b.endsWith('.json') || b.endsWith('.json.tmp'))) {
-      return true;
-    }
-    if (/^config\.backup(?:\.|$)/.test(b)) return true;
-    if (INLINE_DIFF_SENSITIVE_BASENAMES.has(b)) return true;
-    if (INLINE_DIFF_SENSITIVE_SSH_KEYS.has(b)) return true;
-    const ext = path.posix.extname(b);
-    if (ext && INLINE_DIFF_SENSITIVE_EXTS.has(ext)) return true;
-  }
-  const cleanLower = lower.replace(/[. ]+$/, '');
-  if (
-    INLINE_DIFF_SENSITIVE_SYS_PREFIX_RE.test(lower) ||
-    INLINE_DIFF_SENSITIVE_SYS_PREFIX_RE.test(cleanLower) ||
-    INLINE_DIFF_SENSITIVE_SUBPATH_RE.test(lower) ||
-    INLINE_DIFF_SENSITIVE_SUBPATH_RE.test(cleanLower)
-  ) {
-    return true;
-  }
-  const rawSegs = lower.split('/').filter(Boolean);
-  const segPairs = rawSegs
-    .map((raw) => ({ raw, clean: raw.replace(/[. ]+$/, '') }))
-    .filter((p) => p.clean);
-  const segs = segPairs.map((p) => p.clean);
-  const cleanRelPath = (lower.startsWith('/') ? '/' : '') + segs.join('/');
-  if (
-    cleanRelPath !== lower &&
-    (INLINE_DIFF_SENSITIVE_SYS_PREFIX_RE.test(cleanRelPath) ||
-      INLINE_DIFF_SENSITIVE_SUBPATH_RE.test(cleanRelPath))
-  ) {
-    return true;
-  }
-  for (let i = 0; i < segs.length; i += 1) {
-    const seg = segs[i];
-    if (seg === '.gemini') {
-      if (
-        segPairs[i].raw !== '.gemini' ||
-        (segPairs[i + 1] && segPairs[i + 1].raw !== segPairs[i + 1].clean) ||
-        (segPairs[i + 2] && segPairs[i + 2].raw !== segPairs[i + 2].clean) ||
-        !isAllowedGeminiSubpath(segs, i)
-      ) {
-        return true;
-      }
-      continue;
-    }
-    if (INLINE_DIFF_SENSITIVE_DIRS.has(seg)) return true;
-    if (seg === '.git') return true;
-    if (seg === 'thought-translator' && basesToCheck.some((b) => b.endsWith('.json'))) return true;
-  }
-  for (const suffix of INLINE_DIFF_SENSITIVE_SYS_SUFFIXES) {
-    if (
-      lower === suffix ||
-      lower.endsWith(suffix) ||
-      cleanLower === suffix ||
-      cleanLower.endsWith(suffix) ||
-      cleanRelPath === suffix ||
-      cleanRelPath.endsWith(suffix)
-    ) {
-      return true;
-    }
-  }
+  if (isSensitivePathRuleMatch(filePath, { allowGeminiSubpaths: true })) return true;
+  if (isInsideObsidianVaultSync(filePath) || isUserBlockedPathSync(filePath)) return true;
   return false;
 }
 

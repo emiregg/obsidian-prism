@@ -1745,7 +1745,7 @@
       };
     }
 
-    // 注册受控宿主原语供 Daemon live-host-adapter 安全调用（严格仅操作项目级 projectSettingsProvider 或单会话 lsClient）
+    // Controlled host primitives for daemon live-host-adapter
     function registerHostOps() {
       if (destroyed || currentCfg.sidebarStudio !== 'on') return;
       const rpcErr = (err) => ({ ok: false, error: String(err && err.message ? err.message : err) });
@@ -2074,7 +2074,7 @@
               const msg = String(err && err.message ? err.message : err);
               const code = err && (err.code ?? err.rawCode);
               W.__agPrismSidebarLastSendError = `sendUserCascadeMessage:${code ?? ''}:${msg}`;
-              // 仅明确前置参数/不存在错误返回 not-received，网络或未知异常保守返回 ambiguous 严禁盲目重发
+              // Pre-flight errors -> not-received; otherwise ambiguous
               if (code === 3 || code === 5 || code === 'invalid_argument' || code === 'not_found') {
                 return { status: 'not-received', cascadeId };
               }
@@ -2311,11 +2311,11 @@ return { nav: cachedSidebarSlots.nav, nativeList: cachedSidebarSlots.nativeList,
       let headerSlot = null;
       let codeBodySlots = [];
 
-      // 真实宿主布局：6 块（顶栏 40px、导航按钮区、上分割线、列表滚动区、下分割线、底栏 Customizations）
+      // Native layout sections
       if (rawChildren.length >= 4 && rawChildren[0] && !rawChildren[0].contains(nativeList)) {
         headerSlot = rawChildren[0];
         let endIdx = rawChildren.length;
-        // 保留原生底栏（Customizations 按钮及紧邻其上的 1px 分割线）
+        // Keep native footer
         const last = rawChildren[endIdx - 1];
         if (last && !last.contains(nativeList)) {
           const lr = last.getBoundingClientRect();
@@ -2354,7 +2354,7 @@ return { nav: cachedSidebarSlots.nav, nativeList: cachedSidebarSlots.nativeList,
       const slots = resolveNativeSidebarSlots();
       if (!slots) return false;
 
-      // 防空屏硬熔断：仅在无法读到目录且原生有行时，若切到 Chat 模式保护不盲隐藏
+      // Empty-screen guard
       if (snapshot.activeMode === 'code') {
         const nativeRows = slots.nativeList.querySelectorAll('[data-testid="conversation-row-sidebar"], button[data-cascade-id], a[href^="/c/"]');
         if (nativeRows.length > 0 && catalogItems.length === 0) {
@@ -2698,7 +2698,7 @@ return { nav: cachedSidebarSlots.nav, nativeList: cachedSidebarSlots.nativeList,
         } else if (st.textContent !== CHAT_PULSE_MINIMAL_SHADOW_CSS) {
           st.textContent = CHAT_PULSE_MINIMAL_SHADOW_CSS;
         }
-        // 确保 Chat 极简卡内始终展示 Gemini 额度，不停留在 Claude 标签
+        // Keep Gemini quota active
         try {
           const qtabs = pulse.shadowRoot.querySelector('[data-ag-pulse-qtabs]');
           if (qtabs) {
@@ -3323,130 +3323,92 @@ return { nav: cachedSidebarSlots.nav, nativeList: cachedSidebarSlots.nativeList,
       host.chatHomeEl._refs.sendBtn.disabled = !ready;
     }
 
+    const BLK = 'Blocked path', OCT = 'application/octet-stream';
+    const pushAtt = (n, m, s, i, x) => pendingAttachments.push({ id: makeUuid(), name: n, mimeType: m || OCT, size: s, isImage: !!i, ...x });
+    const mkPreview = (s, i) => (i && typeof URL?.createObjectURL === 'function' ? URL.createObjectURL(s) : '');
+    const appendRefs = (ns, k, inp) => {
+      if (!ns.length || !inp) return;
+      const s = ns.map((n) => `@${n}`).join(' ');
+      composerText = composerText ? `${composerText} ${s}` : T(k, s);
+      inp.textContent = composerText;
+      renderChatHome();
+    };
+    async function isBlockedLocalFile(file) {
+      const fp = typeof file?.path === 'string' ? file.path.trim() : '';
+      if (!fp) { showToast('Use file picker'); return true; }
+      try {
+        const c = await callDaemonRpc('check-file-path', { path: fp });
+        if (!c?.ok || c.blocked) { showToast(c?.error?.message || BLK); return true; }
+        return false;
+      } catch { showToast(BLK); return true; }
+    }
+
+    function addPickedAttachments(list) {
+      let n = 0;
+      for (const p of Array.isArray(list) ? list : []) {
+        if (!p || pendingAttachments.length >= 6) { if (pendingAttachments.length >= 6) showToast(T('attMaxToast')); break; }
+        const m = p.mimeType || OCT;
+        if (typeof p.textContent === 'string') { pushAtt(p.name || 'document.txt', m, p.size || p.textContent.length, 0, { textContent: p.textContent }); n++; }
+        else if (typeof p.base64Data === 'string') {
+          try {
+            const b = Uint8Array.from(atob(p.base64Data), (c) => c.charCodeAt(0)), i = p.isImage || m.startsWith('image/');
+            pushAtt(p.name || 'attachment', m, p.size || b.byteLength, i, { bytes: b, previewUrl: mkPreview(new Blob([b], { type: m }), i) });
+            n++;
+          } catch {}
+        }
+      }
+      if (n) { renderPendingAttachments(); renderChatHome(); }
+    }
+
     async function addPendingAttachments(fileList) {
       const files = Array.from(fileList || []).filter(Boolean);
-      if (files.length === 0) return;
-      const textExtRe = /\.(txt|md|markdown|csv|json|xml|yaml|yml|html|htm|css|js|mjs|ts|tsx|py|java|go|rs|sql|log|ini|toml)$/i;
-      let added = 0;
-      for (let i = 0; i < files.length; i++) {
-        if (pendingAttachments.length >= 6) {
-          showToast(T('attMaxToast'));
-          break;
-        }
-        const f = files[i];
-        if (f.size > 10 * 1024 * 1024) {
-          showToast(T('attTooLarge10', f.name));
-          continue;
-        }
-        const mime = f.type || '';
-        const isImage = mime.startsWith('image/');
-        const isBinaryMedia = isImage || mime === 'application/pdf' || mime.startsWith('audio/') || mime.startsWith('video/');
+      if (!files.length) return;
+      let n = 0;
+      for (const f of files) {
+        if (pendingAttachments.length >= 6) { showToast(T('attMaxToast')); break; }
+        if (f.size > 10485760) { showToast(T('attTooLarge10', f.name)); continue; }
+        if (await isBlockedLocalFile(f)) continue;
+        const m = f.type || '', i = m.startsWith('image/');
         try {
-          if (isBinaryMedia) {
-            const ab = await f.arrayBuffer();
-            const previewUrl =
-              isImage && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
-                ? URL.createObjectURL(f)
-                : '';
-            pendingAttachments.push({
-              id: makeUuid(),
-              name: f.name || (isImage ? `screenshot-${Date.now()}.png` : 'attachment'),
-              mimeType: mime || 'application/octet-stream',
-              size: f.size,
-              isImage,
-              bytes: new Uint8Array(ab),
-              previewUrl,
-            });
-            added++;
-          } else if (mime.startsWith('text/') || textExtRe.test(f.name || '')) {
-            const txt = await f.text();
-            pendingAttachments.push({
-              id: makeUuid(),
-              name: f.name || 'document.txt',
-              mimeType: mime || 'text/plain',
-              size: f.size,
-              isImage: false,
-              textContent: txt,
-            });
-            added++;
-          } else {
-            const ab = await f.arrayBuffer();
-            pendingAttachments.push({
-              id: makeUuid(),
-              name: f.name || 'file',
-              mimeType: mime || 'application/octet-stream',
-              size: f.size,
-              isImage: false,
-              bytes: new Uint8Array(ab),
-            });
-            added++;
-          }
+          if (i || m === 'application/pdf' || /^(?:audio|video)\//.test(m)) pushAtt(f.name || (i ? `screenshot-${Date.now()}.png` : 'attachment'), m, f.size, i, { bytes: new Uint8Array(await f.arrayBuffer()), previewUrl: mkPreview(f, i) });
+          else if (m.startsWith('text/') || /\.(txt|md|markdown|csv|json|xml|yaml|yml|html|htm|css|js|mjs|ts|tsx|py|java|go|rs|sql|log|ini|toml)$/i.test(f.name || '')) pushAtt(f.name || 'document.txt', m || 'text/plain', f.size, 0, { textContent: await f.text() });
+          else pushAtt(f.name || 'file', m, f.size, 0, { bytes: new Uint8Array(await f.arrayBuffer()) });
+          n++;
         } catch {}
       }
-      if (added > 0) {
-        renderPendingAttachments();
-        renderChatHome();
-      }
+      if (n) { renderPendingAttachments(); renderChatHome(); }
     }
 
+    const sparkName = (id) => (snapshot?.sparkProjects || []).find((p) => p.id === id)?.name || 'Spark';
     async function importFilesToSpark(fileList, sparkProjectId) {
-      const files = Array.from(fileList || []).filter(Boolean);
-      if (!sparkProjectId || files.length === 0) return [];
-      const imported = [];
-      for (let i = 0; i < files.length; i++) {
-        const f = files[i];
-        if (f.size > 8 * 1024 * 1024) {
-          showToast(T('attTooLarge8', f.name));
-          continue;
-        }
+      const files = Array.from(fileList || []).filter(Boolean), out = [];
+      if (!sparkProjectId || !files.length) return out;
+      for (const f of files) {
+        if (f.size > 8388608) { showToast(T('attTooLarge8', f.name)); continue; }
+        if (await isBlockedLocalFile(f)) continue;
         try {
-          const ab = await f.arrayBuffer();
-          const b64 = arrayBufferToBase64(ab);
-          const r = await callDaemonRpc('import-spark-file', {
-            sparkProjectId,
-            fileName: f.name || `file-${Date.now()}`,
-            base64Data: b64,
-          });
-          if (r && r.ok && r.result && r.result.fileName) {
-            imported.push(r.result.fileName);
-          } else if (r && r.error && r.error.message) {
-            showToast(r.error.message);
-          }
+          const sp = typeof f.path === 'string' ? f.path.trim() : '';
+          if (!sp) continue;
+          const r = await callDaemonRpc('import-spark-file', { sparkProjectId, fileName: f.name || `file-${Date.now()}`, base64Data: arrayBufferToBase64(await f.arrayBuffer()), sourcePath: sp });
+          if (r?.ok && r.result?.fileName) out.push(r.result.fileName);
+          else if (r?.error?.message) showToast(r.error.message);
         } catch {}
       }
-      if (imported.length > 0) {
-        const proj = (snapshot?.sparkProjects || []).find((p) => p.id === sparkProjectId);
-        showToast(T('importedToast', imported.length, proj ? proj.name : 'Spark', imported[0]));
-      }
-      return imported;
+      if (out.length) showToast(T('importedToast', out.length, sparkName(sparkProjectId), out[0]));
+      return out;
     }
 
-    function openChatFilePicker(importToSparkId) {
-      const inp = document.createElement('input');
-      inp.type = 'file';
-      inp.multiple = true;
-      inp.accept = importToSparkId
-        ? '.pdf,.txt,.md,.csv,.json,.docx,.xlsx,.pptx,.png,.jpg,.jpeg,.webp,.html,.xml,.yaml,.yml'
-        : 'image/*,.pdf,.txt,.md,.csv,.json,.xml,.yaml,.yml,.html,.css,.js,.ts,.py';
-      inp.style.display = 'none';
-      inp.addEventListener('change', async () => {
-        const fl = inp.files;
-        inp.remove();
-        if (!fl || fl.length === 0) return;
-        if (importToSparkId) {
-          const names = await importFilesToSpark(fl, importToSparkId);
-          if (names.length && host.chatHomeEl && host.chatHomeEl._refs) {
-            const refStr = names.map((n) => `@${n}`).join(' ');
-            composerText = composerText ? `${composerText} ${refStr}` : T('importPromptTpl', refStr);
-            host.chatHomeEl._refs.input.textContent = composerText;
-            renderChatHome();
-          }
-        } else {
-          await addPendingAttachments(fl);
-        }
-      });
-      document.body.appendChild(inp);
-      inp.click();
+    async function openChatFilePicker(id) {
+      try {
+        const r = await callDaemonRpc('pick-import-files', id ? { mode: 'spark', sparkProjectId: id } : { mode: 'attachment' });
+        if (!r || r.canceled) return;
+        if (r.blockedCount > 0) showToast(BLK);
+        if (!r.ok) { if (r.error?.message) showToast(r.error.message); return; }
+        if (id) {
+          const ns = Array.isArray(r.imported) ? r.imported.filter(Boolean) : [];
+          if (ns.length) { showToast(T('importedToast', ns.length, sparkName(id), ns[0])); appendRefs(ns, 'importPromptTpl', host.chatHomeEl?._refs?.input); }
+        } else if (Array.isArray(r.files) && r.files.length) addPickedAttachments(r.files);
+      } catch { showToast(BLK); }
     }
 
     function openSparkFilesPopover(anchorEl, sparkProjectId) {
@@ -3581,7 +3543,7 @@ return { nav: cachedSidebarSlots.nav, nativeList: cachedSidebarSlots.nativeList,
       }
     }
 
-    // 持久化顶栏 [ </> Code | ○ Chat ] 切换胶囊（绝不重建，保证失重弹簧横滑 100% 流畅触发）
+    // Persistent top mode pill
     function ensureModeDock(slots) {
       const { nav, headerSlot } = slots;
       const insertBeforeNode = headerSlot ? headerSlot.nextSibling : nav.firstChild;
@@ -3664,7 +3626,7 @@ return { nav: cachedSidebarSlots.nav, nativeList: cachedSidebarSlots.nativeList,
       updateDot(r.chatDot, 'chat', 'Chat');
     }
 
-    // 持久化 Chat 侧栏容器（头部与搜索框永不销毁，仅局部更新 list 区）
+    // Persistent Chat sidebar container
     function ensureChatPane(slots) {
       const { nav } = slots;
       const anchorAfterDock = host.modeDockEl ? host.modeDockEl.nextSibling : nav.firstChild;
@@ -4804,7 +4766,7 @@ return { nav: cachedSidebarSlots.nav, nativeList: cachedSidebarSlots.nativeList,
     }
 
     function resolveMainCanvasHost() {
-      // 优先挂到 [data-testid="sidebar-split"] 的右侧常驻主内容面板：它在 '/' <-> '/c/xxx' 路由切换时永远不会被 React 卸载！
+      // Prefer persistent sidebar-split right panel
       const split = document.querySelector('[data-testid="sidebar-split"]');
       if (split && split.children && split.children.length >= 2) {
         const rightPane = split.children[split.children.length - 1];
@@ -4892,15 +4854,7 @@ return { nav: cachedSidebarSlots.nav, nativeList: cachedSidebarSlots.nativeList,
               const imgs = all.filter((f) => (f.type || '').startsWith('image/'));
               const docs = all.filter((f) => !(f.type || '').startsWith('image/'));
               if (imgs.length > 0) await addPendingAttachments(imgs);
-              if (docs.length > 0) {
-                const names = await importFilesToSpark(docs, spkId);
-                if (names.length > 0) {
-                  const refsTxt = names.map((n) => `@${n}`).join(' ');
-                  composerText = composerText ? `${composerText} ${refsTxt}` : T('dropPromptTpl', refsTxt);
-                  input.textContent = composerText;
-                  renderChatHome();
-                }
-              }
+              if (docs.length > 0) appendRefs(await importFilesToSpark(docs, spkId), 'dropPromptTpl', input);
             } else {
               await addPendingAttachments(fl);
             }
@@ -4915,21 +4869,8 @@ return { nav: cachedSidebarSlots.nav, nativeList: cachedSidebarSlots.nativeList,
           input.addEventListener('paste', (e) => {
             const dt = e.clipboardData;
             if (!dt) return;
-            const pastedFiles = [];
-            if (dt.files && dt.files.length > 0) {
-              for (let i = 0; i < dt.files.length; i++) pastedFiles.push(dt.files[i]);
-            } else if (dt.items && dt.items.length > 0) {
-              for (let i = 0; i < dt.items.length; i++) {
-                if (dt.items[i].kind === 'file') {
-                  const f = dt.items[i].getAsFile();
-                  if (f) pastedFiles.push(f);
-                }
-              }
-            }
-            if (pastedFiles.length > 0) {
-              e.preventDefault();
-              void addPendingAttachments(pastedFiles);
-            }
+            const pf = dt.files?.length ? Array.from(dt.files) : Array.from(dt.items || []).filter((x) => x.kind === 'file').map((x) => x.getAsFile()).filter(Boolean);
+            if (pf.length) { e.preventDefault(); void addPendingAttachments(pf); }
           });
           input.addEventListener('input', () => {
             composerText = input.textContent || '';
@@ -5101,7 +5042,7 @@ return { nav: cachedSidebarSlots.nav, nativeList: cachedSidebarSlots.nativeList,
           return;
         }
 
-        // 原地增量热更（保证 Knowledge <-> Spark 切换 0px 跳动且所有 CSS 过渡自然执行）
+        // In-place incremental update
         const isSpark = snapshot.chatDraft && snapshot.chatDraft.kind === 'spark';
         const paused = document.hidden || currentCfg.motionLevel === 'off';
         host.chatHomeEl.setAttribute('data-visible', '1');
@@ -5149,7 +5090,7 @@ return { nav: cachedSidebarSlots.nav, nativeList: cachedSidebarSlots.nativeList,
         refs.projLbl.textContent = proj ? proj.name : T('workFolder');
         refs.fenceLbl.textContent = proj && proj.sharedWithCode ? T('sharedProtected') : T('safetyGuard');
 
-        // 淡雅起手灵感胶囊（按 Pure / Spark 切换，可一键关闭持久化）
+        // Starter chips
         const policy = getEffectiveChatPolicy();
         const showChips = Boolean(policy.showStarterChips && !composerText.trim() && pendingAttachments.length === 0);
         refs.starterRow.setAttribute('data-hidden', showChips ? '0' : '1');
@@ -5233,7 +5174,7 @@ return { nav: cachedSidebarSlots.nav, nativeList: cachedSidebarSlots.nativeList,
           if (modeJustChanged) {
             try { W.__agPrism?.suppressEntryMotion?.(950); } catch {}
           }
-          // Code 模式：100% 原封不动释放原生侧边栏（保留全部工作区分组、运行态动画、Swarm 与子代理标识）
+          // Code mode: keep native sidebar untouched
           const returningNodes = host.parkedNativeNodes.slice();
           restoreNativeSidebarVisibility();
           if (modeJustChanged && currentCfg.motionLevel !== 'off') {
@@ -5256,7 +5197,7 @@ return { nav: cachedSidebarSlots.nav, nativeList: cachedSidebarSlots.nativeList,
             host.chatPaneEl.setAttribute('data-entering', '0');
           }
         } else {
-          // Chat 模式：仅柔和收起原生列表区（保留原生顶栏与底栏），平滑展开 Chat 面板
+          // Chat mode: collapse native list, expand Chat panel
           const nextParked = [];
           for (let i = 0; i < slots.codeBodySlots.length; i++) {
             const node = slots.codeBodySlots[i];
@@ -5323,7 +5264,7 @@ return { nav: cachedSidebarSlots.nav, nativeList: cachedSidebarSlots.nativeList,
     const onDocModelPointerCapture = (e) => {
       const hit = matchChatRunningModelTrigger(e);
       if (!hit) return;
-      // Radix DropdownMenu 在 pointerdown/mousedown 阶段就会打开原生菜单，必须在捕获阶段直接拦截
+      // Intercept Radix DropdownMenu on capture
       stopHostEvt(e);
     };
     const onDocModelTriggerCapture = (e) => {

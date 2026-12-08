@@ -118,7 +118,8 @@ test('adaptSettingsPanelForAgyDock hides updater, autoUpdate/updateChannel & uni
   assert.ok(adapted.includes('managed by AGY Dock: built-in updater hidden'));
   assert.ok(adapted.includes('managed by AGY Dock: autoUpdate & updateChannel hidden'));
   assert.ok(adapted.includes('managed by AGY Dock: built-in uninstall button hidden'));
-  assert.ok(adapted.includes('managed by AGY Dock: repo status probe skipped'));
+  assert.equal(/void\s+invokePrismRepoAction\('status',\s*version\)\.then\(\(st\)\s*=>\s*st\s*&&\s*applyRepoStatusView/.test(adapted), false, 'silent repo status probe must not exist in adapted settings-panel');
+  assert.equal(adapted.includes("invokePrismRepoAction('update-status', version)"), false, 'silent mount update-status probe must not exist in adapted settings-panel');
   assert.ok(adapted.includes("managedBy: 'agy-dock'"));
   assert.ok(!/ap\(aboutBox,\s*updNote,\s*ap\(mkEl\('div',\s*CARD_CLS\),\s*buildRow\(rowDefs\.autoUpdate\)/.test(adapted));
   assert.ok(!/ap\(\s*aboutBox,\s*ap\(\s*uBox,/.test(adapted), 'uninstall confirm box should not be mounted to aboutBox');

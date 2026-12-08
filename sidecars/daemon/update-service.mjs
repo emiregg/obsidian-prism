@@ -6,12 +6,11 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { createProxyFetch, redactProxySecrets } from './proxy-fetch.mjs';
 
-export const GITHUB_REPO = 'RMvdesi/obsidian-prism';
-export const LATEST_RELEASE_API = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
-export const RELEASES_LIST_API = `https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=15`;
-export const RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO}/releases`;
+export const GITHUB_REPO = '';
+export const LATEST_RELEASE_API = '';
+export const RELEASES_LIST_API = '';
+export const RELEASES_PAGE_URL = '';
 
 export function normalizeUpdateChannel(raw) {
   return raw === 'beta' ? 'beta' : 'stable';
@@ -22,13 +21,7 @@ export const MANUAL_COOLDOWN_MS = 10_000; // 10 seconds
 export const MAX_ASSET_BYTES = 64 * 1024 * 1024; // 64 MiB
 export const MAX_REDIRECTS = 5;
 
-export const TRUSTED_RELEASE_HOSTS = Object.freeze([
-  'github.com',
-  'api.github.com',
-  'objects.githubusercontent.com',
-  'release-assets.githubusercontent.com',
-  'github-releases.githubusercontent.com',
-]);
+export const TRUSTED_RELEASE_HOSTS = Object.freeze([]);
 
 const TRUSTED_HOST_SET = new Set(TRUSTED_RELEASE_HOSTS);
 const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
@@ -232,10 +225,7 @@ export class UpdateService {
     getConfig = null,
     proxyOptions = null,
   } = {}) {
-    this.fetchFn =
-      typeof fetchFn === 'function'
-        ? fetchFn
-        : createProxyFetch({ ...(proxyOptions || {}), config, getConfig });
+    this.fetchFn = typeof fetchFn === 'function' ? fetchFn : null;
     this.spawnFn = spawnFn;
     this.platform = platform;
     this.currentVersion = normalizeVersionStr(currentVersion) || DEFAULT_CURRENT_VERSION;
@@ -271,41 +261,8 @@ export class UpdateService {
     return true;
   }
 
-  async _trustedFetch(rawUrl, opts = {}, redirectCount = 0) {
-    if (typeof this.fetchFn !== 'function') {
-      throw new Error('fetch_unavailable');
-    }
-    if (!isTrustedReleaseAssetUrl(rawUrl)) {
-      throw new Error('untrusted_release_url');
-    }
-    const signal = opts.signal || (typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(opts.timeoutMs || 20_000) : undefined);
-    const res = await this.fetchFn(rawUrl, {
-      ...opts,
-      ...(signal ? { signal } : {}),
-      redirect: 'manual',
-    });
-    const status = Number(res?.status || 0);
-    if (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) {
-      try { await res.body?.cancel?.(); } catch {}
-      if (redirectCount >= MAX_REDIRECTS) {
-        throw new Error('too_many_redirects');
-      }
-      const loc = getHeaderValue(res.headers, 'location').trim();
-      if (!loc) {
-        throw new Error('redirect_without_location');
-      }
-      let nextUrl;
-      try {
-        nextUrl = new URL(loc, rawUrl).toString();
-      } catch {
-        throw new Error('untrusted_redirect_url');
-      }
-      if (!isTrustedReleaseAssetUrl(nextUrl)) {
-        throw new Error('untrusted_redirect_url');
-      }
-      return this._trustedFetch(nextUrl, opts, redirectCount + 1);
-    }
-    return res;
+  async _trustedFetch(_rawUrl, _opts = {}, _redirectCount = 0) {
+    throw new Error('updates_disabled_offline');
   }
 
   _selectReleaseAssets(rel) {
@@ -414,393 +371,60 @@ export class UpdateService {
     if (this._lastCheckResult && this._lastCheckResult.channel === this.channel) {
       return {
         ...this._lastCheckResult,
+        disabled: true,
+        offline: true,
         channel: this.channel,
-        isPrerelease: Boolean(this._lastCheckResult.isPrerelease),
-        applying: this.applying,
-        lastError: this._lastError,
+        releaseUrl: '',
+        downloadUrl: null,
+        applying: false,
+        lastError: null,
       };
     }
     return {
       ok: true,
+      disabled: true,
+      offline: true,
       channel: this.channel,
-      isPrerelease: false,
       currentVersion: this.currentVersion,
       latestVersion: this.currentVersion,
       latestTag: null,
       hasUpdate: false,
-      mode: this.platform === 'win32' ? 'installer' : 'manual',
-      hotReloadCapable: this.platform === 'win32',
-      manualRequired: this.platform !== 'win32',
-      releaseUrl: RELEASES_PAGE_URL,
+      releaseUrl: '',
       downloadUrl: null,
       checkedAt: null,
-      applying: this.applying,
-      lastError: this._lastError,
-    };
-  }
-
-  _recordNoUpdate(targetChannel, checkedAt, manual, extra = null) {
-    const res = {
-      ok: true,
-      channel: targetChannel,
-      isPrerelease: false,
-      currentVersion: this.currentVersion,
-      latestVersion: this.currentVersion,
-      latestTag: null,
-      hasUpdate: false,
-      ...(extra || {}),
-      mode: this.platform === 'win32' ? 'installer' : 'manual',
-      hotReloadCapable: this.platform === 'win32',
-      manualRequired: this.platform !== 'win32',
-      releaseUrl: RELEASES_PAGE_URL,
-      downloadUrl: null,
-      checkedAt,
-      applying: this.applying,
+      applying: false,
       lastError: null,
     };
-    if (this.channel === targetChannel) {
-      this._lastError = null;
-      this._lastRelease = null;
-      this._lastCheckAt = checkedAt;
-      if (manual) this._lastManualCheckAt = checkedAt;
-      this._lastCheckResult = res;
-    }
-    return res;
   }
 
-  async checkForUpdates({ force = false, manual = false, channel = null } = {}) {
+  async checkForUpdates({ channel = null } = {}) {
     if (channel !== null && channel !== undefined) {
       this.setChannel(channel);
     }
-    const targetChannel = this.channel;
-    if (this._checkInFlight && this._inFlightChannel === targetChannel) {
-      return this._checkInFlight;
-    }
-
-    const now = this.nowFn();
-    if (
-      !force &&
-      this._lastCheckResult &&
-      this._lastCheckResult.channel === targetChannel &&
-      this._lastCheckAt > 0 &&
-      now - this._lastCheckAt < this.checkTtlMs
-    ) {
-      return {
-        ...this._lastCheckResult,
-        channel: targetChannel,
-        isPrerelease: Boolean(this._lastCheckResult.isPrerelease),
-        cached: true,
-        applying: this.applying,
-        lastError: this._lastError,
-      };
-    }
-
-    if (
-      manual &&
-      this._lastCheckResult &&
-      this._lastCheckResult.channel === targetChannel &&
-      this._lastManualCheckAt > 0 &&
-      now - this._lastManualCheckAt < this.manualCooldownMs
-    ) {
-      return {
-        ...this._lastCheckResult,
-        channel: targetChannel,
-        isPrerelease: Boolean(this._lastCheckResult.isPrerelease),
-        cached: true,
-        throttled: true,
-        applying: this.applying,
-        lastError: this._lastError,
-      };
-    }
-
-    const run = async () => {
-      void this._cleanupStaleTempDirs().catch(() => {});
-      try {
-        const apiUrl = targetChannel === 'beta' ? RELEASES_LIST_API : LATEST_RELEASE_API;
-        const res = await this._trustedFetch(apiUrl, {
-          headers: {
-            Accept: 'application/vnd.github+json',
-            'User-Agent': 'Obsidian-Prism-Updater',
-          },
-          timeoutMs: 15_000,
-        });
-        if (!res.ok) {
-          try { await res.body?.cancel?.(); } catch {}
-          const errCode = `http_${res.status}`;
-          if (this.channel === targetChannel) this._lastError = errCode;
-          return {
-            ...this.getStatus(),
-            channel: targetChannel,
-            ok: false,
-            error: errCode,
-            lastError: errCode,
-            checkedAt: this.nowFn(),
-          };
-        }
-        const payload = await res.json();
-        const checkedAt = this.nowFn();
-
-        let rel = null;
-        if (targetChannel === 'beta') {
-          rel = this._pickBestBetaOrStableRelease(payload);
-          if (!rel) return this._recordNoUpdate(targetChannel, checkedAt, manual);
-        } else {
-          rel = payload;
-          if (rel?.draft === true || rel?.prerelease === true) {
-            return this._recordNoUpdate(targetChannel, checkedAt, manual, { skippedPrerelease: true });
-          }
-        }
-
-        const latestTag = String(rel?.tag_name || '').trim();
-        const latestVersion = normalizeVersionStr(latestTag) || this.currentVersion;
-        const parsedLatest = parseSemver(latestTag);
-        const isPrerelease = Boolean(rel?.prerelease === true || (parsedLatest && parsedLatest.pre.length > 0));
-        // Gentle channel switch: compareSemver > 0 ensures switching beta -> stable never forces a downgrade
-        const hasUpdate = Boolean(latestTag && compareSemver(latestTag, this.currentVersion) > 0);
-        const sel = this._selectReleaseAssets(rel);
-
-        const out = {
-          ok: true,
-          channel: targetChannel,
-          isPrerelease,
-          currentVersion: this.currentVersion,
-          latestVersion,
-          latestTag: latestTag || null,
-          hasUpdate,
-          mode: sel.mode,
-          hotReloadCapable: sel.hotReloadCapable,
-          manualRequired: sel.manualRequired,
-          releaseUrl: sel.releaseUrl,
-          downloadUrl: sel.downloadUrl,
-          assetName: sel.targetAsset?.name || null,
-          expectedSha256: sel.assetDigestSha256,
-          checkedAt,
-          applying: this.applying,
-          lastError: null,
-        };
-        if (this.channel === targetChannel) {
-          this._lastError = null;
-          this._lastRelease = rel;
-          this._lastCheckAt = checkedAt;
-          if (manual) this._lastManualCheckAt = checkedAt;
-          this._lastCheckResult = out;
-        }
-        return out;
-      } catch (err) {
-        const msg = redactProxySecrets(String(err?.message || err || 'check_failed'));
-        if (this.channel === targetChannel) this._lastError = msg;
-        return {
-          ...this.getStatus(),
-          channel: targetChannel,
-          ok: false,
-          error: msg,
-          lastError: msg,
-          checkedAt: this.nowFn(),
-        };
-      } finally {
-        if (this._checkInFlight === p) {
-          this._checkInFlight = null;
-          this._inFlightChannel = null;
-        }
-      }
+    const checkedAt = this.nowFn();
+    const res = {
+      ok: true,
+      disabled: true,
+      offline: true,
+      channel: this.channel,
+      currentVersion: this.currentVersion,
+      latestVersion: this.currentVersion,
+      latestTag: null,
+      hasUpdate: false,
+      releaseUrl: '',
+      downloadUrl: null,
+      checkedAt,
+      applying: false,
+      lastError: null,
     };
-
-    const p = run();
-    this._checkInFlight = p;
-    this._inFlightChannel = targetChannel;
-    return p;
+    this._lastError = null;
+    this._lastRelease = null;
+    this._lastCheckAt = checkedAt;
+    this._lastCheckResult = res;
+    return res;
   }
 
-  async _resolveExpectedSha256(sel) {
-    if (sel.assetDigestSha256) return sel.assetDigestSha256;
-    const shaUrl = sel.shaAsset?.browser_download_url;
-    if (!shaUrl || !isTrustedSelectedAssetUrl(shaUrl) || !sel.targetAsset?.name) {
-      return null;
-    }
-    const res = await this._trustedFetch(shaUrl, {
-      headers: { 'User-Agent': 'Obsidian-Prism-Updater' },
-      timeoutMs: 15_000,
-    });
-    if (!res.ok) {
-      try { await res.body?.cancel?.(); } catch {}
-      throw new Error(`sha256sums_http_${res.status}`);
-    }
-    const buf = await readResponseBufferWithLimit(res, 1024 * 1024);
-    const sums = parseSha256Sums(buf.toString('utf8'));
-    if (sums.has(sel.targetAsset.name)) return sums.get(sel.targetAsset.name);
-    const lowerTarget = sel.targetAsset.name.toLowerCase();
-    for (const [k, v] of sums.entries()) {
-      if (k.toLowerCase() === lowerTarget) return v;
-    }
-    return null;
-  }
-
-  async applyReleaseUpdate({ confirm = false, auto = false } = {}) {
-    if (confirm !== true) {
-      return { ok: false, applied: false, error: 'confirmation_required' };
-    }
-    if (this._applyInFlight) {
-      return this._applyInFlight;
-    }
-
-    const run = async () => {
-      this.applying = true;
-      let tmpDir = null;
-      let latestTag = null;
-      try {
-        const status = await this.checkForUpdates({ force: false });
-        if (!status.ok) {
-          return {
-            ok: false,
-            applied: false,
-            error: status.error || 'check_failed',
-          };
-        }
-        if (!status.hasUpdate) {
-          return {
-            ok: true,
-            channel: this.channel,
-            isPrerelease: Boolean(status.isPrerelease),
-            applied: false,
-            upToDate: true,
-            currentVersion: this.currentVersion,
-            latestVersion: status.latestVersion,
-          };
-        }
-
-        latestTag = status.latestTag;
-        if (auto && latestTag && this._failedAutoTags.has(latestTag)) {
-          return {
-            ok: false,
-            channel: this.channel,
-            isPrerelease: Boolean(status.isPrerelease),
-            applied: false,
-            skippedFailedTag: true,
-            targetVersion: status.latestVersion,
-            latestTag,
-            error: 'auto_update_previously_failed_for_tag',
-          };
-        }
-
-        if (this.platform !== 'win32') {
-          return {
-            ok: true,
-            channel: this.channel,
-            isPrerelease: Boolean(status.isPrerelease),
-            applied: false,
-            manualRequired: true,
-            mode: 'manual',
-            targetVersion: status.latestVersion,
-            latestTag,
-            downloadUrl: status.downloadUrl || status.releaseUrl,
-            releaseUrl: status.releaseUrl,
-          };
-        }
-
-        const sel = this._selectReleaseAssets(this._lastRelease);
-        if (!sel.targetAsset || !sel.downloadUrl) {
-          throw new Error('installer_asset_not_found');
-        }
-
-        const expectedSha256 = await this._resolveExpectedSha256(sel);
-        if (!expectedSha256) {
-          throw new Error('sha256_unavailable');
-        }
-        const dlRes = await this._trustedFetch(sel.downloadUrl, {
-          headers: { 'User-Agent': 'Obsidian-Prism-Updater' },
-          timeoutMs: 120_000,
-        });
-        if (!dlRes.ok) {
-          try { await dlRes.body?.cancel?.(); } catch {}
-          throw new Error(`download_http_${dlRes.status}`);
-        }
-        const buf = await readResponseBufferWithLimit(dlRes, this.maxAssetBytes);
-
-        // 写盘前先在内存中完成 SHA-256 验签，杜绝未验签二进制落盘
-        const actualSha256 = crypto.createHash('sha256').update(buf).digest('hex').toLowerCase();
-        if (actualSha256 !== expectedSha256) {
-          throw new Error('sha256_mismatch');
-        }
-
-        const rootStat = this.lstatSyncFn(this.tmpRoot);
-        if (
-          !rootStat ||
-          (typeof rootStat.isSymbolicLink === 'function' && rootStat.isSymbolicLink()) ||
-          (typeof rootStat.isDirectory === 'function' && !rootStat.isDirectory())
-        ) {
-          throw new Error('refused_symlink_tmproot');
-        }
-        tmpDir = fs.mkdtempSync(path.join(this.tmpRoot, 'ag-prism-upd-'));
-        const dirStat = this.lstatSyncFn(tmpDir);
-        if (dirStat && typeof dirStat.isSymbolicLink === 'function' && dirStat.isSymbolicLink()) {
-          throw new Error('refused_symlink_tmpdir');
-        }
-
-        const exePath = path.join(tmpDir, 'obsidian-prism-installer.exe');
-        const fd = fs.openSync(exePath, 'wx', 0o700);
-        try {
-          fs.writeFileSync(fd, buf);
-        } finally {
-          fs.closeSync(fd);
-        }
-
-        const exeStat = this.lstatSyncFn(exePath);
-        if (!exeStat || (typeof exeStat.isSymbolicLink === 'function' && exeStat.isSymbolicLink()) || (typeof exeStat.isFile === 'function' && !exeStat.isFile())) {
-          throw new Error('refused_symlink_installer');
-        }
-        if (exeStat.size > this.maxAssetBytes) {
-          throw new Error('asset_too_large');
-        }
-
-        const spawnCwd =
-          this.platform === 'win32'
-            ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32')
-            : path.dirname(exePath);
-        const child = this.spawnFn(exePath, ['--install', '--silent', '--no-relaunch-prompt'], {
-          detached: true,
-          cwd: spawnCwd,
-          stdio: 'ignore',
-          windowsHide: true,
-        });
-        child?.on?.('error', () => {});
-        child?.unref?.();
-
-        this._lastError = null;
-        return {
-          ok: true,
-          applied: true,
-          scheduled: true,
-          hotReloadExpected: true,
-          needsHardReloadHint: true,
-          mode: 'installer',
-          targetVersion: status.latestVersion,
-          latestTag,
-          sha256: actualSha256,
-          sha256Verified: Boolean(expectedSha256),
-        };
-      } catch (err) {
-        if (tmpDir) {
-          try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
-        }
-        const msg = redactProxySecrets(String(err?.message || err || 'apply_failed'));
-        this._lastError = msg;
-        if (auto && latestTag) {
-          this._failedAutoTags.add(latestTag);
-        }
-        return {
-          ok: false,
-          applied: false,
-          error: msg,
-          targetVersion: this._lastCheckResult?.latestVersion || null,
-          latestTag,
-        };
-      } finally {
-        this.applying = false;
-        this._applyInFlight = null;
-      }
-    };
-
-    this._applyInFlight = run();
-    return this._applyInFlight;
+  async applyReleaseUpdate() {
+    return { ok: false, applied: false, error: 'updates_disabled_offline' };
   }
 }

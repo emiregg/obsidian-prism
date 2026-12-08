@@ -826,7 +826,7 @@ test('PrismDaemon & install-plugin.cjs: obsidian-prism target, legacy antigravit
 
   // Seed legacy antigravity-prism sibling with user config to test migration + auto-removal
   fs.mkdirSync(legacyPluginDir, { recursive: true });
-  fs.writeFileSync(path.join(legacyPluginDir, 'config.json'), '{"palette":"warm","lightPreset":"alabaster"}\n', 'utf8');
+  fs.writeFileSync(path.join(legacyPluginDir, 'config.json'), '{"palette":"warm","lightPreset":"alabaster","omniModule":"on"}\n', 'utf8');
 
   const sockets = new Set();
   const cdpCalls = [];
@@ -1062,11 +1062,12 @@ test('PrismDaemon & install-plugin.cjs: obsidian-prism target, legacy antigravit
     const upstreamHash = execFileSync('git', ['-C', pusherClone, 'rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim();
     execFileSync('git', ['-C', pusherClone, 'push', 'origin', branchName], { stdio: 'ignore' });
 
+    // Offline fork: status inspects local git refs without running `git fetch`, and pull is disabled offline
     const remoteStatus = await daemon.executeRepoAction({ action: 'status' });
     assert.equal(remoteStatus.hasRemote, true);
-    assert.equal(remoteStatus.behind, 1);
-    assert.equal(remoteStatus.hasUpdates, true);
-    assert.equal(remoteStatus.upToDate, false);
+    assert.equal(remoteStatus.behind, 0);
+    assert.equal(remoteStatus.hasUpdates, false);
+    assert.equal(remoteStatus.upToDate, true);
 
     const waitUntil = async (predicate, timeoutMs = 8000, intervalMs = 25) => {
       const deadline = Date.now() + timeoutMs;
@@ -1078,7 +1079,6 @@ test('PrismDaemon & install-plugin.cjs: obsidian-prism target, legacy antigravit
       return predicate();
     };
 
-    const beforeDocScripts = cdpCalls.filter((c) => c.method === 'Page.addScriptToEvaluateOnNewDocument').length;
     lastRepoResolveExpr = null;
     sendWs(wsServerConn, {
       method: 'Runtime.bindingCalled',
@@ -1090,12 +1090,9 @@ test('PrismDaemon & install-plugin.cjs: obsidian-prism target, legacy antigravit
 
     await waitUntil(() => Boolean(lastRepoResolveExpr), 9000, 30);
     assert.ok(lastRepoResolveExpr, 'Expected __agPrismRepoBridge.resolve callback via CDP');
-    assert.ok(lastRepoResolveExpr.includes(upstreamHash));
-    assert.ok(lastRepoResolveExpr.includes('"updated":true'));
-    assert.ok(lastRepoResolveExpr.includes('"hotReloaded":true'));
-
-    const afterDocScripts = cdpCalls.filter((c) => c.method === 'Page.addScriptToEvaluateOnNewDocument').length;
-    assert.ok(afterDocScripts > beforeDocScripts, 'Pulling new commits must immediately hot-push updated bundle to CDP windows');
+    assert.ok(lastRepoResolveExpr.includes('"offline":true'));
+    assert.ok(lastRepoResolveExpr.includes('"error":"git_network_disabled_offline"'));
+    assert.ok(lastRepoResolveExpr.includes('"updated":false'));
 
     // Trigger batch setting update (`patch-batch`) over SETTING_BINDING -> writes config.json once & fast-refreshes
     sendWs(wsServerConn, {

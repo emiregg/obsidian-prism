@@ -246,7 +246,11 @@ export async function broadcastWallpaperConfigToWindows(rpc, latestCfg, { exclud
   return delivered;
 }
 
-export async function executeWallpaperRpc(rpc, action, actionPayload = {}, { entry = null, executionContextId = undefined, broadcastAll = false } = {}) {
+export async function executeWallpaperRpc(rpc, action, actionPayload = {}, { entry = null, executionContextId = undefined, broadcastAll = false, isAuthorized = null, checkAuth = null } = {}) {
+  const authFn = typeof isAuthorized === 'function' ? isAuthorized : (typeof checkAuth === 'function' ? checkAuth : null);
+  const authorized = () => !authFn || Boolean(authFn());
+  const unauthorized = { ok: false, aborted: true, error: 'unauthorized' };
+  if (!authorized()) return unauthorized;
   const act = typeof action === 'string' ? action.trim() : '';
   if (!isAllowedStudioAction(act)) return { ok: false, error: `Unknown wallpaper action: ${act || 'empty'}` };
   const safePayload = actionPayload && typeof actionPayload === 'object' && !Array.isArray(actionPayload) ? actionPayload : {};
@@ -255,9 +259,11 @@ export async function executeWallpaperRpc(rpc, action, actionPayload = {}, { ent
   if (act === 'request-scene-bundle') return { ok: false, delivered: false, reason: 'scene-engine-removed' };
   if (act === 'request-runtime-bundle') {
     if (await isWallpaperDisabled(rpc)) return { ok: true, skipped: true, reason: 'wallpaper_disabled', mountedCount: 0 };
+    if (!authorized()) return unauthorized;
     if (entry) return deliverWallpaperRuntimeToEntry(rpc, entry, executionContextId);
     let mountedCount = 0;
     for (const item of rpc.sessionRegistry.sessions.values()) {
+      if (!authorized()) return unauthorized;
       const t = rpc.resolveTrustedBroadcastContextId(item);
       if (!t.ok || item.wallpaperSkipped) continue;
       const r = await deliverWallpaperRuntimeToEntry(rpc, item, t.contextId);
@@ -273,6 +279,7 @@ export async function executeWallpaperRpc(rpc, action, actionPayload = {}, { ent
   let result, svc = null, hookBroadcasted = false;
   try {
     svc = await rpc.channelOrchestrator.ensureWallpaperService();
+    if (!authorized()) return unauthorized;
     const cdpT = rpc.getCdp();
     const resolveHookTheme = () => {
       const ov = cdpT?.readConfig?.()?.themeOverride;
@@ -282,14 +289,16 @@ export async function executeWallpaperRpc(rpc, action, actionPayload = {}, { ent
     const svcHooks = {
       getActiveTheme: resolveHookTheme,
       onConfigChanged: (latestCfg) => {
-        if (!latestCfg || typeof latestCfg !== 'object') return Promise.resolve(0);
+        if (!authorized() || !latestCfg || typeof latestCfg !== 'object') return Promise.resolve(0);
         hookBroadcasted = true;
         return broadcastWallpaperConfigToWindows(rpc, latestCfg, { excludeEntry: null }).catch(() => 0);
       },
     };
+    if (!authorized()) return unauthorized;
     result = !svc || typeof svc.handleAction !== 'function'
       ? { ok: false, error: 'wallpaper_service_unavailable' }
       : await svc.handleAction(act, safePayload, svcHooks);
+    if (!authorized()) return unauthorized;
     if (
       act === 'get-state'
       && result
@@ -301,8 +310,10 @@ export async function executeWallpaperRpc(rpc, action, actionPayload = {}, { ent
       && typeof svc?.handleAction === 'function'
     ) {
       const scanRes = await svc.handleAction('scan-steam', {}).catch(() => null);
+      if (!authorized()) return unauthorized;
       if (scanRes && scanRes.ok) {
         const refreshed = await svc.handleAction(act, safePayload, svcHooks).catch(() => null);
+        if (!authorized()) return unauthorized;
         if (refreshed && refreshed.ok) result = refreshed;
         else {
           result = {
@@ -321,6 +332,7 @@ export async function executeWallpaperRpc(rpc, action, actionPayload = {}, { ent
   } catch (err) {
     result = { ok: false, error: sanitizeSecretText(err?.message || err) };
   }
+  if (!authorized()) return unauthorized;
 
   let studioPort = resolveStudioPortFromRpc(rpc);
   if (!studioPort) {
@@ -329,9 +341,11 @@ export async function executeWallpaperRpc(rpc, action, actionPayload = {}, { ent
       || rpc?.wallpaperStudioServer || null;
     if (srv?._startingPromise) {
       await srv._startingPromise.catch(() => null);
+      if (!authorized()) return unauthorized;
       studioPort = resolveStudioPortFromRpc(rpc);
     } else if (typeof rpc?.channelOrchestrator?.services?.startWallpaperStudioServer === 'function') {
       await rpc.channelOrchestrator.services.startWallpaperStudioServer().catch(() => null);
+      if (!authorized()) return unauthorized;
       studioPort = resolveStudioPortFromRpc(rpc);
     }
   }
@@ -362,7 +376,7 @@ export async function executeWallpaperRpc(rpc, action, actionPayload = {}, { ent
       || (act === 'we-scene-pause' && result.recovered === true)
     )
   );
-  if (shouldBroadcast) {
+  if (shouldBroadcast && authorized()) {
     let latestCfg = result.config && typeof result.config === 'object' ? result.config : null;
     if (!latestCfg && svc) {
       try {
@@ -372,12 +386,14 @@ export async function executeWallpaperRpc(rpc, action, actionPayload = {}, { ent
         } else if (typeof svc.getConfigSync === 'function') latestCfg = svc.getConfigSync();
       } catch {}
     }
+    if (!authorized()) return unauthorized;
     if (latestCfg && typeof latestCfg === 'object') {
       let justMountedSelfRuntime = false;
       if (latestCfg.enabled && entry && !entry.session?.closed && needsWallpaperRuntimeMount(rpc, entry)) {
         const mountRes = await deliverWallpaperRuntimeToEntry(rpc, entry, executionContextId).catch(() => null);
         if (mountRes && mountRes.ok !== false) justMountedSelfRuntime = true;
       }
+      if (!authorized()) return unauthorized;
       const shouldApplyToSelf = Boolean(broadcastAll || justMountedSelfRuntime);
       await broadcastWallpaperConfigToWindows(rpc, latestCfg, {
         excludeEntry: shouldApplyToSelf ? null : entry,

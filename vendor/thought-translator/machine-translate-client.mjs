@@ -2,6 +2,7 @@
 // Zero external dependencies; strict HTTPS allowlist (anti-SSRF); per-route cooldowns & throttling.
 
 import crypto from 'node:crypto';
+import { isStrictLoopbackOnly } from '../../src/security/net-guard.mjs';
 
 export const ALLOWED_MT_HOSTS = Object.freeze(
   new Set(['translate.googleapis.com', 'www.bing.com'])
@@ -215,6 +216,7 @@ export class MachineTranslateClient {
   }
 
   async planRoutes(override = null) {
+    if (isStrictLoopbackOnly()) return [];
     const mode = this._getProxyMode(override) || 'auto';
     const directs = [{ id: 'google:direct', engine: 'google', channel: 'direct', proxy: null, proxyMode: mode }, { id: 'bing:direct', engine: 'bing', channel: 'direct', proxy: null, proxyMode: mode }];
     if (mode === 'direct') return directs;
@@ -235,6 +237,7 @@ export class MachineTranslateClient {
   }
 
   async _fetchMt(url, init, route, ms, sig) {
+    if (isStrictLoopbackOnly()) throw new Error('offline_loopback_only');
     const safeUrl = assertAllowedMtUrl(url);
     if (!this._sendRequest) throw new Error('Machine translate transport unavailable');
     const ab = this._makeAbort(ms, sig);
@@ -320,6 +323,7 @@ export class MachineTranslateClient {
 
   async translateBatch(text, targetLang = 'zh-CN', sig = null) {
     if (sig?.aborted) throw new Error('Translation aborted');
+    if (isStrictLoopbackOnly()) throw new Error('offline_loopback_only');
     const { masked, spans, tag } = maskCode(String(text || ''));
     if (!masked.trim()) return '';
     const routes = await this.planRoutes(null);
@@ -351,6 +355,9 @@ export class MachineTranslateClient {
   }
 
   async diagnose({ proxyOverride = null, timeoutMs = 5000, safeRedact = null, classifyErrReason = null } = {}) {
+    if (isStrictLoopbackOnly()) {
+      return { ok: false, target: 'gtx', latencyMs: 0, reason: 'offline_loopback_only', error: 'offline_loopback_only', attemptedRoutes: [] };
+    }
     const redact = fnOpt(safeRedact, this._redact), classify = fnOpt(classifyErrReason, (e) => {
       const m = String(e?.message || e || '');
       return e?.name === 'TimeoutError' || e?.name === 'AbortError' || /timed?\s*out|timeout|aborted/i.test(m)

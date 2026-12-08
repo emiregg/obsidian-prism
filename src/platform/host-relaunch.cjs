@@ -18,6 +18,7 @@ const {
   isAntigravityLinuxTarget,
   isMainAntigravityProcessSignature,
 } = require('./shortcut-flags.cjs');
+const { isLoopbackWsUrl } = require('../cdp/transport.cjs');
 const { isAntigravityCdpVersionInfo } = require('./cdp-port-probe.cjs');
 
 const CDP_PORT_PROBE_SCRIPT = path.join(__dirname, 'cdp-port-probe.cjs');
@@ -95,9 +96,14 @@ async function probeLoopbackCdpVersionAsync(port, opts = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetchImpl(`http://127.0.0.1:${p}/json/version`, { signal: controller.signal });
-    if (!res || !res.ok) return false;
+    const res = await fetchImpl(`http://127.0.0.1:${p}/json/version`, {
+      redirect: 'error',
+      signal: controller.signal,
+    });
+    if (!res || !res.ok || res.redirected || (typeof res.status === 'number' && res.status !== 200)) return false;
     const info = await res.json();
+    const wsUrl = typeof info?.webSocketDebuggerUrl === 'string' ? info.webSocketDebuggerUrl.trim() : '';
+    if (!isLoopbackWsUrl(wsUrl)) return false;
     return isAntigravityCdpVersionInfo(info, p);
   } catch {
     return false;

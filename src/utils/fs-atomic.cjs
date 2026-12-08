@@ -7,21 +7,31 @@ const crypto = require('node:crypto');
 const fsSafe = require('./fs-safe.cjs');
 const { execFile } = require('node:child_process');
 
-function execGit(args, cwd, timeoutMs = 12000, extraConfigs = []) {
+function execGit(args, cwd, timeoutMs = 12000, extraConfigs = [], envOverride = null) {
   const cfgFlags = [
-    '-c',
-    'protocol.ext.allow=never',
-    '-c',
-    'submodule.recurse=false',
-    '-c',
-    'core.fsmonitor=false',
+    '-c', 'protocol.http.allow=never',
+    '-c', 'protocol.https.allow=never',
+    '-c', 'protocol.ssh.allow=never',
+    '-c', 'protocol.git.allow=never',
+    '-c', 'protocol.file.allow=never',
+    '-c', 'protocol.ext.allow=never',
+    '-c', 'fetch.negotiationAlgorithm=noop',
+    '-c', 'submodule.recurse=false',
+    '-c', 'core.fsmonitor=false',
   ];
   for (const flag of extraConfigs) cfgFlags.push(flag);
+  const env = {
+    ...process.env,
+    ...(envOverride && typeof envOverride === 'object' ? envOverride : {}),
+    GIT_ALLOW_PROTOCOL: '',
+    GIT_NO_LAZY_FETCH: '1',
+    GIT_TERMINAL_PROMPT: '0',
+  };
   return new Promise((resolve, reject) => {
     execFile(
       'git',
       [...cfgFlags, ...args],
-      { cwd, encoding: 'utf8', windowsHide: true, timeout: timeoutMs, maxBuffer: 1024 * 1024 },
+      { cwd, encoding: 'utf8', windowsHide: true, timeout: timeoutMs, maxBuffer: 1024 * 1024, env },
       (err, stdout, stderr) => {
         if (err) {
           const msg = String(stderr || err.message || 'git command failed').trim();

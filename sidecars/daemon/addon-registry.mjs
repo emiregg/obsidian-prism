@@ -17,7 +17,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DEFAULT_ROOT_DIR = path.resolve(__dirname, '..', '..');
 
-export const GITHUB_REPO = 'RMvdesi/obsidian-prism';
+export const GITHUB_REPO = '';
 export const ADDONS_LAB_ENV_VAR = 'OBSIDIAN_PRISM_ADDONS_LAB';
 export const ADDONS_DIR_ENV_VAR = 'AG_PRISM_ADDONS_DIR';
 
@@ -35,21 +35,10 @@ const WINDOWS_INVALID_SEG_CHARS_RE = /[<>:"|?*]/;
 const WINDOWS_RESERVED_DEVICE_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 const ENCODED_TRAVERSAL_RE = /(?:%2e|%5c|%00)/i;
 
-export const TRUSTED_ADDON_HOSTS = Object.freeze([
-  'github.com',
-  'api.github.com',
-  'raw.githubusercontent.com',
-  'objects.githubusercontent.com',
-  'release-assets.githubusercontent.com',
-  'github-releases.githubusercontent.com',
-]);
+export const TRUSTED_ADDON_HOSTS = Object.freeze([]);
 
 const TRUSTED_HOST_SET = new Set(TRUSTED_ADDON_HOSTS);
-const REPO_LOCKED_HOST_PREFIXES = Object.freeze({
-  'github.com': `/${GITHUB_REPO.toLowerCase()}/`,
-  'raw.githubusercontent.com': `/${GITHUB_REPO.toLowerCase()}/`,
-  'api.github.com': `/repos/${GITHUB_REPO.toLowerCase()}/`,
-});
+const REPO_LOCKED_HOST_PREFIXES = Object.freeze({});
 
 export const REDLINE_DIR_SEGMENTS = Object.freeze([
   'conversations_archive',
@@ -614,7 +603,7 @@ export class AddonRegistry {
     tmpDir = os.tmpdir(),
     extraAllowedRoots = [],
     env = process.env,
-    fetchFn = globalThis.fetch,
+    fetchFn = null,
     lstatSyncFn = fs.lstatSync,
     realpathSyncFn = fs.realpathSync,
     maxManifestBytes = MAX_MANIFEST_BYTES,
@@ -885,315 +874,15 @@ export class AddonRegistry {
     };
   }
 
-  async _trustedFetch(rawUrl, opts = {}, redirectCount = 0) {
-    if (typeof this.fetchFn !== 'function') {
-      throw new Error('fetch_unavailable');
-    }
-    if (!isTrustedAddonUrl(rawUrl)) {
-      throw new Error(redirectCount > 0 ? 'untrusted_redirect_url' : 'untrusted_addon_url');
-    }
-    const signal =
-      opts.signal ||
-      (typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(opts.timeoutMs || this.timeoutMs) : undefined);
-
-    const res = await this.fetchFn(rawUrl, {
-      ...opts,
-      ...(signal ? { signal } : {}),
-      redirect: 'manual',
-    });
-
-    const status = Number(res?.status || 0);
-    if (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) {
-      try { await res.body?.cancel?.(); } catch {}
-      if (redirectCount >= this.maxRedirects) {
-        throw new Error('too_many_redirects');
-      }
-      const loc = getHeaderValue(res.headers, 'location').trim();
-      if (!loc) {
-        throw new Error('redirect_without_location');
-      }
-      // 若 Location 为绝对 URL 且携带显式端口，new URL().toString() 可能剥离 :443，需预先拦截
-      if (/^https?:\/\//i.test(loc) && EXPLICIT_PORT_RE.test(loc)) {
-        throw new Error('untrusted_redirect_url');
-      }
-      let nextUrl;
-      try {
-        nextUrl = new URL(loc, rawUrl).toString();
-      } catch {
-        throw new Error('untrusted_redirect_url');
-      }
-      if (!isTrustedAddonUrl(nextUrl)) {
-        throw new Error('untrusted_redirect_url');
-      }
-      const nextHeaders = { ...(opts.headers || {}) };
-      delete nextHeaders.Authorization;
-      delete nextHeaders.authorization;
-      delete nextHeaders.Cookie;
-      delete nextHeaders.cookie;
-      return this._trustedFetch(nextUrl, { ...opts, headers: nextHeaders }, redirectCount + 1);
-    }
-    return res;
+  async _trustedFetch(_rawUrl, _opts = {}, _redirectCount = 0) {
+    throw new Error('remote_addons_disabled_offline');
   }
 
   /**
-   * 仅从白名单仓库拉取 manifest 与文件，全量在内存完成 SHA-256 校验后原子落盘至 addons/<id>/。
+   * 远端扩展安装已在离线模式下禁用。
    */
-  async install({ manifestUrl, expectedManifestSha256 = null, id: expectedId = null } = {}) {
-    if (!isTrustedAddonUrl(manifestUrl)) {
-      return { ok: false, error: 'untrusted_addon_url' };
-    }
-    if (expectedManifestSha256 !== null && expectedManifestSha256 !== undefined) {
-      const expHex = String(expectedManifestSha256).trim().toLowerCase();
-      if (!SHA256_HEX_RE.test(expHex)) {
-        return { ok: false, error: 'invalid_expected_manifest_sha256' };
-      }
-    }
-    if (expectedId !== null && expectedId !== undefined && !ADDON_ID_RE.test(String(expectedId).trim())) {
-      return { ok: false, error: 'invalid_addon_id' };
-    }
-
-    let manifestBuf;
-    try {
-      const mRes = await this._trustedFetch(manifestUrl, {
-        headers: {
-          Accept: 'application/json',
-          'User-Agent': 'Obsidian-Prism-AddonRegistry',
-        },
-      });
-      if (!mRes.ok) {
-        try { await mRes.body?.cancel?.(); } catch {}
-        return { ok: false, error: `manifest_http_${mRes.status}` };
-      }
-      manifestBuf = await readResponseBufferWithLimit(mRes, this.maxManifestBytes);
-    } catch (err) {
-      return { ok: false, error: String(err?.message || 'manifest_fetch_failed') };
-    }
-
-    const actualManifestSha256 = computeSha256Hex(manifestBuf);
-    if (expectedManifestSha256 !== null && expectedManifestSha256 !== undefined) {
-      if (actualManifestSha256 !== String(expectedManifestSha256).trim().toLowerCase()) {
-        return { ok: false, error: 'manifest_sha256_mismatch' };
-      }
-    }
-
-    let rawManifest;
-    try {
-      rawManifest = JSON.parse(manifestBuf.toString('utf8').replace(/^\uFEFF/, ''));
-    } catch {
-      return { ok: false, error: 'invalid_manifest_json' };
-    }
-
-    const schemaCheck = validateAddonManifest(rawManifest, { manifestUrl, requireFileUrls: true });
-    if (!schemaCheck.ok) {
-      return {
-        ok: false,
-        error: schemaCheck.error,
-        ...(schemaCheck.file ? { file: schemaCheck.file } : {}),
-      };
-    }
-
-    const manifest = schemaCheck.manifest;
-    if (expectedId !== null && expectedId !== undefined && manifest.id !== String(expectedId).trim()) {
-      return { ok: false, error: 'manifest_id_mismatch' };
-    }
-    if (this._bundledMap.has(manifest.id)) {
-      return { ok: false, error: 'cannot_override_bundled_addon' };
-    }
-
-    // 第一阶段：全部文件先在内存中拉取并逐一校验 SHA-256，任意失败零磁盘写入
-    const verifiedBuffers = [];
-    let totalBytes = 0;
-    for (const fileItem of manifest.files) {
-      let fileBuf;
-      try {
-        const fRes = await this._trustedFetch(fileItem.url, {
-          headers: {
-            'User-Agent': 'Obsidian-Prism-AddonRegistry',
-          },
-        });
-        if (!fRes.ok) {
-          try { await fRes.body?.cancel?.(); } catch {}
-          return { ok: false, error: `file_http_${fRes.status}`, file: fileItem.path };
-        }
-        fileBuf = await readResponseBufferWithLimit(fRes, this.maxFileBytes);
-      } catch (err) {
-        return { ok: false, error: String(err?.message || 'file_fetch_failed'), file: fileItem.path };
-      }
-
-      if (fileItem.size !== undefined && fileBuf.byteLength !== fileItem.size) {
-        return { ok: false, error: 'file_size_mismatch', file: fileItem.path };
-      }
-      totalBytes += fileBuf.byteLength;
-      if (totalBytes > this.maxTotalBytes) {
-        return { ok: false, error: 'addon_total_size_exceeded', file: fileItem.path };
-      }
-
-      const actualSha = computeSha256Hex(fileBuf);
-      if (actualSha !== fileItem.sha256) {
-        return { ok: false, error: 'sha256_mismatch', file: fileItem.path };
-      }
-      verifiedBuffers.push({ fileItem, buf: fileBuf });
-    }
-
-    // 第二阶段：校验目标目录链无符号链接，经隐藏临时 staging 目录写入后原子 rename 落盘
-    let stagingDir = null;
-    let backupDir = null;
-    let targetDir = null;
-    try {
-      const { realAddonsDir, stopRoot } = this._assertAddonsDirChainSafe({ createIfMissing: true });
-      if (!realAddonsDir) {
-        throw new Error('addons_dir_unavailable');
-      }
-
-      targetDir = path.join(this.addonsDir, manifest.id);
-      if (!isWithinDir(targetDir, this.addonsDir, false)) {
-        throw new Error('path_traversal_detected');
-      }
-
-      // 若目标已存在，严格确认其本身不是 symlink/junction 且真实路径在 addonsDir 内
-      let targetExists = false;
-      try {
-        const tStat = this.lstatSyncFn(targetDir);
-        if (tStat) {
-          if (tStat.isSymbolicLink() || !tStat.isDirectory()) {
-            throw new Error('refused_symlink_target');
-          }
-          const realTarget = this.realpathSyncFn(targetDir);
-          if (!isWithinDir(realTarget, realAddonsDir, false)) {
-            throw new Error('refused_symlink_target');
-          }
-          targetExists = true;
-        }
-      } catch (err) {
-        if (!err || err.code !== 'ENOENT') throw err;
-      }
-
-      const nonce = crypto.randomBytes(6).toString('hex');
-      stagingDir = path.join(this.addonsDir, `.staging-${manifest.id}-${process.pid}-${nonce}`);
-      fs.mkdirSync(stagingDir, { mode: 0o700 });
-
-      const stStat = this.lstatSyncFn(stagingDir);
-      if (!stStat || stStat.isSymbolicLink() || !stStat.isDirectory()) {
-        throw new Error('refused_symlink_staging');
-      }
-      const realStagingDir = this.realpathSyncFn(stagingDir);
-      if (!isWithinDir(realStagingDir, realAddonsDir, false)) {
-        throw new Error('refused_symlink_staging');
-      }
-
-      for (const { fileItem, buf } of verifiedBuffers) {
-        const relCheck = validateSafeRelativePath(fileItem.path);
-        if (!relCheck.ok) {
-          throw new Error(relCheck.error);
-        }
-        const destFile = path.resolve(stagingDir, ...relCheck.segments);
-        if (!isWithinDir(destFile, stagingDir, false)) {
-          throw new Error('path_traversal_detected');
-        }
-        const destParent = path.dirname(destFile);
-        fs.mkdirSync(destParent, { recursive: true, mode: 0o700 });
-        if (hasSymlinkInChain(destParent, stagingDir, this.lstatSyncFn)) {
-          throw new Error('refused_symlink_staging');
-        }
-        const realParent = this.realpathSyncFn(destParent);
-        if (!isWithinDir(realParent, realStagingDir, true)) {
-          throw new Error('path_traversal_detected');
-        }
-        const fd = fs.openSync(destFile, 'wx', 0o600);
-        try {
-          fs.writeFileSync(fd, buf);
-          try { fs.fsyncSync(fd); } catch {}
-        } finally {
-          fs.closeSync(fd);
-        }
-        const fStat = this.lstatSyncFn(destFile);
-        if (!fStat || fStat.isSymbolicLink() || !fStat.isFile()) {
-          throw new Error('refused_symlink_file');
-        }
-      }
-
-      const persistedManifest = {
-        id: manifest.id,
-        version: manifest.version,
-        name: manifest.name,
-        description: manifest.description,
-        ...(manifest.entry ? { entry: manifest.entry } : {}),
-        files: manifest.files.map((f) => ({
-          path: f.path,
-          sha256: f.sha256,
-          ...(f.size !== undefined ? { size: f.size } : {}),
-        })),
-        manifestSha256: actualManifestSha256,
-        installedAt: new Date().toISOString(),
-      };
-      const manifestDest = path.join(stagingDir, 'manifest.json');
-      const mFd = fs.openSync(manifestDest, 'wx', 0o600);
-      try {
-        fs.writeFileSync(mFd, JSON.stringify(persistedManifest, null, 2) + '\n', 'utf8');
-        try { fs.fsyncSync(mFd); } catch {}
-      } finally {
-        fs.closeSync(mFd);
-      }
-
-      // 原子替换前再次复核父链与目标状态
-      if (hasSymlinkInChain(this.addonsDir, stopRoot, this.lstatSyncFn)) {
-        throw new Error('refused_symlink_addons_dir');
-      }
-      if (targetExists) {
-        const tStatBeforeSwap = this.lstatSyncFn(targetDir);
-        if (!tStatBeforeSwap || tStatBeforeSwap.isSymbolicLink() || !tStatBeforeSwap.isDirectory()) {
-          throw new Error('refused_symlink_target');
-        }
-        backupDir = path.join(this.addonsDir, `.backup-${manifest.id}-${process.pid}-${nonce}`);
-        fs.renameSync(targetDir, backupDir);
-        try {
-          fs.renameSync(stagingDir, targetDir);
-          stagingDir = null;
-        } catch (swapErr) {
-          try { fs.renameSync(backupDir, targetDir); } catch {}
-          backupDir = null;
-          throw swapErr;
-        }
-        try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch {}
-        backupDir = null;
-      } else {
-        // 确保并发下 targetDir 没在此时被替换成 symlink
-        try {
-          const lateStat = this.lstatSyncFn(targetDir);
-          if (lateStat && lateStat.isSymbolicLink()) {
-            throw new Error('refused_symlink_target');
-          }
-        } catch (err) {
-          if (!err || err.code !== 'ENOENT') throw err;
-        }
-        fs.renameSync(stagingDir, targetDir);
-        stagingDir = null;
-      }
-
-      const finalRealTarget = this.realpathSyncFn(targetDir);
-      if (!isWithinDir(finalRealTarget, realAddonsDir, false)) {
-        throw new Error('refused_symlink_target');
-      }
-
-      return {
-        ok: true,
-        id: manifest.id,
-        version: manifest.version,
-        name: manifest.name,
-        filesCount: manifest.files.length,
-        manifestSha256: actualManifestSha256,
-        installDir: targetDir,
-      };
-    } catch (err) {
-      return { ok: false, error: String(err?.message || 'addon_install_failed') };
-    } finally {
-      if (stagingDir) {
-        try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch {}
-      }
-      if (backupDir) {
-        try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch {}
-      }
-    }
+  async install() {
+    return { ok: false, error: 'remote_addons_disabled_offline' };
   }
 
   /**

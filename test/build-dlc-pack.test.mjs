@@ -64,26 +64,20 @@ test('build-dlc-pack: packing periodic-3d and wallpaper-scene-engine into the sa
   assert.deepEqual(packB.files, ['bin/obsidian-prism-wgc-bridge.exe']);
   assert.ok(Array.isArray(packB.entries) && packB.entries.length === 2);
 
-  // Compatible with src/dlc/dlc-manager.mjs getDlcState()
+  // Hardened offline fork: DLC_MANIFEST_URL is empty and getDlcState never fetches remote catalog
+  assert.equal(DLC_MANIFEST_URL, '');
+  let remoteCalls = 0;
   const state = await getDlcState({
     baseDir: path.join(tmp, 'dlc-state-check'),
-    dnsLookup: async () => [{ address: '185.199.108.153', family: 4 }],
-    fetchFn: async (url) => {
-      assert.equal(url, DLC_MANIFEST_URL);
-      return {
-        ok: true,
-        status: 200,
-        headers: new Headers({ 'content-type': 'application/json' }),
-        async arrayBuffer() {
-          const buf = fs.readFileSync(path.join(out1, 'manifest.json'));
-          return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
-        },
-      };
+    fetchFn: async () => {
+      remoteCalls += 1;
+      throw new Error('must not fetch remote catalog offline');
     },
   });
-  assert.equal(state.remoteFetched, true);
-  assert.equal(state.packs.find((p) => p.id === 'periodic-keyboard-3d')?.sha256, packA.sha256);
-  assert.equal(state.packs.find((p) => p.id === 'wallpaper-scene-engine')?.sha256, packB.sha256);
+  assert.equal(remoteCalls, 0);
+  assert.equal(state.remoteFetched, false);
+  assert.equal(state.packs.some((p) => p.id === 'periodic-keyboard-3d'), true);
+  assert.equal(state.packs.some((p) => p.id === 'wallpaper-scene-engine'), true);
 
   // Order 2: Pack B -> Pack A produces identical deterministic canonical order
   const out2 = path.join(tmp, 'out-b-then-a');

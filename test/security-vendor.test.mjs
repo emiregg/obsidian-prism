@@ -461,7 +461,13 @@ test('P1 sidebar-client: bounded FIFO cap (<= 256) and off/destroy clear for res
   h.win.__agPrismSidebar.destroy();
 });
 
-test('P1 translator-service: blocks IPv6/multicast SSRF variants, keeps explicit http/LAN compatibility, preserves baseUrlError, and never leaks 3rd-party API keys to api.openai.com', async () => {
+test('P1 translator-service: blocks IPv6/multicast SSRF variants, keeps explicit http/LAN compatibility, preserves baseUrlError, and never leaks 3rd-party API keys to api.openai.com', async (t) => {
+  const prevRemoteOutbound = process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+  process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = '1';
+  t.after(() => {
+    if (prevRemoteOutbound === undefined) delete process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+    else process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = prevRemoteOutbound;
+  });
   // 1) 云元数据 / 未指定 / 链路本地 / 组播保留 / 危险端口 / 非 HTTP(S) 协议永远封杀
   const blockedUrls = [
     'http://169.254.169.254/latest/meta-data/',
@@ -841,7 +847,29 @@ test('P2 pulse-dashboard: store LRU preserves processing background sessions & b
   }
 });
 
-test('security-vendor 7: ThoughtTranslatorService _request blocks DNS-rebinding SSRF (direct & HTTP proxy), allows explicit loopback/LAN/http, and forces redirect=error', async () => {
+test('security-vendor 7: ThoughtTranslatorService _request blocks non-loopback by default, and with remote opt-in blocks DNS-rebinding SSRF (direct & HTTP proxy), allows explicit loopback/LAN/http, and forces redirect=error', async (t) => {
+  const prevRemoteOutbound = process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+  delete process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+  const offlineTmp = mkRealTempDir('prism-tt-offline-default-');
+  try {
+    const offlineSvc = new ThoughtTranslatorService({
+      configFile: path.join(offlineTmp, 'offline.json'),
+      cacheFile: path.join(offlineTmp, 'offline-cache.json'),
+      fetchImpl: async () => { throw new Error('must not be called offline'); },
+    });
+    await assert.rejects(
+      () => offlineSvc._request('https://api.openai.com/v1/models', { method: 'GET' }),
+      /offline loopback-only mode/i
+    );
+    offlineSvc.dispose();
+  } finally {
+    fs.rmSync(offlineTmp, { recursive: true, force: true });
+    process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = '1';
+    t.after(() => {
+      if (prevRemoteOutbound === undefined) delete process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+      else process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = prevRemoteOutbound;
+    });
+  }
   const tmpDir = mkRealTempDir('prism-tt-ssrf-');
   try {
     const blockedIps = [

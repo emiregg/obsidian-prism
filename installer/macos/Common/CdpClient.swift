@@ -33,45 +33,29 @@ enum InstallerI18n {
         if s == "en" || s.hasPrefix("en-") || s.hasPrefix("en_") { return "en" }
         return nil
     }
-
     static func parseCliLang(_ args: [String] = CommandLine.arguments) -> String? {
         var i = 1
         while i < args.count {
             let a = args[i]
-            if a == "--lang", i + 1 < args.count {
-                if let norm = normalizeLangCode(args[i + 1]) { return norm }
-                i += 2; continue
-            }
-            if a.hasPrefix("--lang="), let norm = normalizeLangCode(String(a.dropFirst("--lang=".count))) { return norm }
+            if a == "--lang", i + 1 < args.count { if let norm = normalizeLangCode(args[i + 1]) { return norm }; i += 2; continue }
+            if a.hasPrefix("--lang="), let norm = normalizeLangCode(String(a.dropFirst(7))) { return norm }
             i += 1
         }
         return nil
     }
-
-    static func detectLanguage(
-        args: [String] = CommandLine.arguments,
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        preferredLanguages: [String] = Locale.preferredLanguages
-    ) -> String {
+    static func detectLanguage(args: [String] = CommandLine.arguments, environment: [String: String] = ProcessInfo.processInfo.environment, preferredLanguages: [String] = Locale.preferredLanguages) -> String {
         if let cli = parseCliLang(args) { return cli }
         if let envVal = normalizeLangCode(environment["AG_PRISM_LANG"]) { return envVal }
         if let first = preferredLanguages.first?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), first.hasPrefix("zh") { return "zh" }
         return "en"
     }
-
     static func setExplicitLanguage(_ raw: String?) {
-        guard let norm = normalizeLangCode(raw) else { return }
-        lock.lock(); cachedLang = norm; lock.unlock()
+        guard let norm = normalizeLangCode(raw) else { return }; lock.lock(); cachedLang = norm; lock.unlock()
     }
-
     static var currentLanguage: String {
-        lock.lock()
-        if let existing = cachedLang { lock.unlock(); return existing }
-        let resolved = detectLanguage()
-        cachedLang = resolved; lock.unlock()
-        return resolved
+        lock.lock(); if let existing = cachedLang { lock.unlock(); return existing }
+        let resolved = detectLanguage(); cachedLang = resolved; lock.unlock(); return resolved
     }
-
     static var isChinese: Bool { currentLanguage == "zh" }
     static func tr(_ zh: String, _ en: String) -> String { isChinese ? zh : en }
 }
@@ -109,11 +93,16 @@ final class PluginManifest {
     }
 }
 
+final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate {
+    static let shared = NoRedirectSessionDelegate()
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
+}
+
 final class CdpSession: NSObject, URLSessionWebSocketDelegate {
     private var urlSession: URLSession!
     private var wsTask: URLSessionWebSocketTask!
     private let lock = NSLock()
-    private let sendQueue = DispatchQueue(label: "io.github.rmvdesi.obsidian-prism.cdp.send")
+    private let sendQueue = DispatchQueue(label: "io.github.emiregg.obsidian-prism.cdp.send")
     private var nextId: Int = 0
     private var pending: [Int: (Result<[String: JsonValue], Error>) -> Void] = [:]
     private var listeners: [String: [([String: JsonValue]) -> Void]] = [:]
@@ -125,14 +114,14 @@ final class CdpSession: NSObject, URLSessionWebSocketDelegate {
     private override init() { super.init() }
 
     static func connect(wsUrl: String, timeoutMs: Int = 3000) throws -> CdpSession {
-        guard let url = URL(string: wsUrl) else { throw CdpError("Invalid WebSocket URL: \(wsUrl)") }
+        guard CdpHelper.isLoopbackDebuggerWsUrl(wsUrl), let url = URL(string: wsUrl) else { throw CdpError("Rejected non-loopback WebSocket URL: \(wsUrl)") }
         let session = CdpSession()
         let cfg = URLSessionConfiguration.ephemeral
         cfg.connectionProxyDictionary = [:]
         cfg.timeoutIntervalForRequest = max(1.0, Double(timeoutMs) / 1000.0)
         let delegateQueue = OperationQueue()
         delegateQueue.maxConcurrentOperationCount = 1
-        delegateQueue.name = "io.github.rmvdesi.obsidian-prism.cdp.ws"
+        delegateQueue.name = "io.github.emiregg.obsidian-prism.cdp.ws"
         let sem = DispatchSemaphore(value: 0)
         var connectErr: Error?
         session.lock.lock()
@@ -154,11 +143,7 @@ final class CdpSession: NSObject, URLSessionWebSocketDelegate {
     }
 
     func on(_ method: String, callback: @escaping ([String: JsonValue]) -> Void) {
-        lock.lock()
-        var list = listeners[method] ?? []
-        list.append(callback)
-        listeners[method] = list
-        lock.unlock()
+        lock.lock(); var list = listeners[method] ?? []; list.append(callback); listeners[method] = list; lock.unlock()
     }
 
     func send(_ method: String, params: [String: JsonValue]? = nil, timeoutMs: Int = 5000) throws -> [String: JsonValue] {
@@ -211,67 +196,43 @@ final class CdpSession: NSObject, URLSessionWebSocketDelegate {
     func close() { markClosed() }
 
     private func failPending(id: Int, error: Error) {
-        lock.lock()
-        let cb = pending.removeValue(forKey: id)
-        lock.unlock()
-        cb?(.failure(error))
+        lock.lock(); let cb = pending.removeValue(forKey: id); lock.unlock(); cb?(.failure(error))
     }
 
     private func startReceiveLoop() {
-        lock.lock()
-        let isClosed = closed
-        let task = wsTask
-        lock.unlock()
+        lock.lock(); let isClosed = closed, task = wsTask; lock.unlock()
         if isClosed || task == nil { return }
-
         task!.receive { [weak self] result in
             guard let self = self else { return }
             switch result {
             case .success(let message):
                 switch message {
-                case .string(let text):
-                    self.handleMessage(text)
-                case .data(let data):
-                    if let text = String(data: data, encoding: .utf8) {
-                        self.handleMessage(text)
-                    }
-                @unknown default:
-                    break
+                case .string(let text): self.handleMessage(text)
+                case .data(let data): if let text = String(data: data, encoding: .utf8) { self.handleMessage(text) }
+                @unknown default: break
                 }
                 self.startReceiveLoop()
-            case .failure:
-                self.markClosed()
+            case .failure: self.markClosed()
             }
         }
     }
 
     private func handleMessage(_ text: String) {
         guard let msg = try? MiniJson.parseObject(text) else { return }
-
         if let method = msg["method"]?.stringValue {
             let params = msg["params"]?.objectValue ?? [:]
-            lock.lock()
-            let callbacks = listeners[method] ?? []
-            lock.unlock()
-            for cb in callbacks {
-                cb(params)
-            }
+            lock.lock(); let callbacks = listeners[method] ?? []; lock.unlock()
+            for cb in callbacks { cb(params) }
             return
         }
-
         if let id = msg["id"]?.intValue {
-            lock.lock()
-            let cb = pending.removeValue(forKey: id)
-            lock.unlock()
+            lock.lock(); let cb = pending.removeValue(forKey: id); lock.unlock()
             guard let callback = cb else { return }
             if let errVal = msg["error"], case .null = errVal {
             } else if let errVal = msg["error"] {
-                let errMsg = errVal.objectValue?["message"]?.stringValue ?? MiniJson.stringify(errVal, pretty: false)
-                callback(.failure(CdpError(errMsg)))
-                return
+                callback(.failure(CdpError(errVal.objectValue?["message"]?.stringValue ?? MiniJson.stringify(errVal, pretty: false)))); return
             }
-            let resDict = msg["result"]?.objectValue ?? [:]
-            callback(.success(resDict))
+            callback(.success(msg["result"]?.objectValue ?? [:]))
         }
     }
 
@@ -286,56 +247,39 @@ final class CdpSession: NSObject, URLSessionWebSocketDelegate {
     }
 
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
-        lock.lock()
-        opened = true
-        let cb = openCallback
-        openCallback = nil
-        lock.unlock()
-        startReceiveLoop()
-        cb?(nil)
+        lock.lock(); opened = true; let cb = openCallback; openCallback = nil; lock.unlock()
+        startReceiveLoop(); cb?(nil)
     }
-
-    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
-        markClosed()
-    }
-
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) { markClosed() }
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        lock.lock()
-        let wasOpened = opened
-        let cb = openCallback
-        openCallback = nil
-        lock.unlock()
-        if !wasOpened, let cb = cb {
-            cb(error ?? CdpError("CDP connect failed"))
-        }
+        lock.lock(); let wasOpened = opened, cb = openCallback; openCallback = nil; lock.unlock()
+        if !wasOpened, let cb = cb { cb(error ?? CdpError("CDP connect failed")) }
         markClosed()
     }
 }
 
 enum CdpHelper {
     static func getPortFilePath() -> String {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        return ((home as NSString)
-            .appendingPathComponent("Library/Application Support/Antigravity/DevToolsActivePort"))
+        (FileManager.default.homeDirectoryForCurrentUser.path as NSString).appendingPathComponent("Library/Application Support/Antigravity/DevToolsActivePort")
     }
 
     static func readPort(overridePort: Int?) -> Int? {
         if let p = overridePort, p > 0 { return p }
-        if let envPort = ProcessInfo.processInfo.environment["AG_CDP_PORT"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !envPort.isEmpty,
-           let p = Int(envPort), p > 0 {
-            return p
-        }
-        let portFile = getPortFilePath()
-        guard let text = try? String(contentsOfFile: portFile, encoding: .utf8) else { return nil }
+        if let e = ProcessInfo.processInfo.environment["AG_CDP_PORT"]?.trimmingCharacters(in: .whitespacesAndNewlines), !e.isEmpty, let p = Int(e), p > 0 { return p }
+        guard let text = try? String(contentsOfFile: getPortFilePath(), encoding: .utf8) else { return nil }
         let firstLine = text.components(separatedBy: CharacterSet.newlines).first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if let p = Int(firstLine), p > 0 {
-            return p
-        }
+        if let p = Int(firstLine), p > 0 { return p }
         return nil
     }
 
-    // Shared ephemeral session for /json/list probes.
+    static func isLoopbackDebuggerWsUrl(_ raw: String) -> Bool {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty, let c = URLComponents(string: s), let sch = c.scheme?.lowercased(), (sch == "ws" || sch == "wss"), c.user == nil, c.password == nil else { return false }
+        let h = (c.host ?? "").lowercased()
+        return h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]"
+    }
+
     private static let listPagesSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.connectionProxyDictionary = [:]
@@ -343,34 +287,27 @@ enum CdpHelper {
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.timeoutIntervalForRequest = 2.0
         cfg.timeoutIntervalForResource = 2.0
-        return URLSession(configuration: cfg)
+        return URLSession(configuration: cfg, delegate: NoRedirectSessionDelegate.shared, delegateQueue: nil)
     }()
 
     static func listPages(port: Int) throws -> [CdpPageInfo] {
-        guard let url = URL(string: "http://127.0.0.1:\(port)/json/list") else {
-            throw CdpError("Invalid CDP HTTP URL")
-        }
-
+        guard let url = URL(string: "http://127.0.0.1:\(port)/json/list") else { throw CdpError("Invalid CDP HTTP URL") }
         let sem = DispatchSemaphore(value: 0)
-        var fetchedData: Data?
-        var fetchedError: Error?
-
-        let task = listPagesSession.dataTask(with: url) { data, _, err in
-            fetchedData = data
-            fetchedError = err
-            sem.signal()
+        var fetchedData: Data?, fetchedError: Error?, statusCode = 0
+        let task = listPagesSession.dataTask(with: url) { data, resp, err in
+            fetchedData = data; fetchedError = err; statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0; sem.signal()
         }
         task.resume()
-
         if sem.wait(timeout: .now() + .milliseconds(2500)) == .timedOut { task.cancel(); throw CdpError("CDP /json/list timeout") }
         if let err = fetchedError { throw err }
+        guard statusCode == 200 else { throw CdpError("CDP /json/list HTTP \(statusCode)") }
         guard let data = fetchedData, let jsonText = String(data: data, encoding: .utf8) else { throw CdpError("Empty response from /json/list") }
         let targets = try MiniJson.parseArray(jsonText)
         var pages: [CdpPageInfo] = []
         for targetVal in targets {
             guard let t = targetVal.objectValue else { continue }
             let type = t["type"]?.stringValue ?? "", wsUrl = t["webSocketDebuggerUrl"]?.stringValue ?? "", pageUrl = t["url"]?.stringValue ?? "", title = t["title"]?.stringValue ?? ""
-            if isEligibleTarget(type: type, wsUrl: wsUrl, title: title, pageUrl: pageUrl) {
+            if isLoopbackDebuggerWsUrl(wsUrl) && isEligibleTarget(type: type, wsUrl: wsUrl, title: title, pageUrl: pageUrl) {
                 pages.append(CdpPageInfo(id: t["id"]?.stringValue ?? wsUrl, title: title, url: pageUrl, webSocketDebuggerUrl: wsUrl))
             }
         }
@@ -387,7 +324,7 @@ enum CdpHelper {
     }
 
     static func isEligibleTarget(type: String, wsUrl: String, title: String, pageUrl: String) -> Bool {
-        if type != "page" || wsUrl.isEmpty { return false }
+        if type != "page" || !isLoopbackDebuggerWsUrl(wsUrl) { return false }
         let url = pageUrl.trimmingCharacters(in: .whitespacesAndNewlines), ttl = title.trimmingCharacters(in: .whitespacesAndNewlines)
         if url.isEmpty { return false }
         let lowerUrl = url.lowercased()
@@ -431,12 +368,12 @@ enum CdpHelper {
     ("mascot","crab","crab,minis,quad,quad-minis,dual,off"),("logoInk","accent","accent,foreground"),("sidebar","on","O"),("sidebarNavFold","off","off,on"),("projectPartitions","off","O"),("scrollBottomMotion","smooth","smooth,instant"),
     ("accentTone","follow","follow,cobalt,iris,amber,mono"),("userBubbleStyle","classic","classic,prism,aura"),("permissionIconTone","off","off,duotone"),("cornerStyle","balanced","sharp,balanced,soft"),
     ("chatFont","default","default,system-sans,noto-sans,inter,harmony,custom"),("uiFontSize","default","default,12px,14px,16px"),("codeFont","default","default,jetbrains,cascadia,sfmono,custom"),("ambientIntensity","100","0,35,70,100"),
-    ("darkAura","subtle","subtle,balanced,vivid"),("thoughtView","immersive","immersive,bilingual"),("omniModule","on","O"),("linkTarget","builtin","builtin,external"),("sidebarStudio","off","O"),("hostLocalization","auto","A"),
+    ("darkAura","subtle","subtle,balanced,vivid"),("thoughtView","immersive","immersive,bilingual"),("omniModule","off","O"),("linkTarget","builtin","builtin,external"),("sidebarStudio","off","O"),("hostLocalization","auto","A"),
     ("autoUpdate","off","O"),("updateChannel","stable","stable,beta"),("sidePanelVerticalTabs","off","O"),("customCss","off","O"),("uiFont","default","default,system-sans,noto-sans,inter,harmony,custom"),
-    ("terminalFont","default","default,jetbrains,cascadia,sfmono,nerd-mono,custom"),("promptEnhancer","off","O"),("contextGuard","off","O"),("compactThreshold","80","off,75,80,85,90"),("storageGuard","on","O"),("hostPerf","on","O"),("composerDrafts","off","O"),("inlineDiff","on","O"),("strictInputFocus","on","O"),("batterySaver","off","O"),
+    ("terminalFont","default","default,jetbrains,cascadia,sfmono,nerd-mono,custom"),("promptEnhancer","off","O"),("contextGuard","off","O"),("compactThreshold","80","off,75,80,85,90"),("storageGuard","on","O"),("hostPerf","on","O"),("composerDrafts","off","O"),("inlineDiff","off","O"),("strictInputFocus","on","O"),("batterySaver","off","O"),
     ]
-    private static let boolSchemaDefaultTrueKeys = ["homeRipple","homeGlow","composerRestyle","sidebarRestyle","smoothCaret","contextMenu","showDownloadableContent"]
-    private static let boolSchemaDefaultFalseKeys = ["ignoreReducedMotion","sidebarCompact","codeLigatures","autoArchiveOnExit","prismDockPinned","telemetrySpeedCard"]
+    private static let boolSchemaDefaultTrueKeys = ["homeRipple","homeGlow","composerRestyle","sidebarRestyle","smoothCaret","contextMenu"]
+    private static let boolSchemaDefaultFalseKeys = ["ignoreReducedMotion","sidebarCompact","codeLigatures","autoArchiveOnExit","showDownloadableContent","prismDockPinned","telemetrySpeedCard"]
     private static let stringSchemaKeys = ["chatFontCustom","codeFontCustom","themeId","hiddenDockTabs","uiFontCustom","terminalFontCustom","telemetryMetrics","telemetryCardOrder"]
 
     private static func expandEnumSpec(_ spec: String) -> JsonValue {
@@ -705,58 +642,35 @@ enum CdpHelper {
 
     static func updateConfigBatch(baseDir: String, manifest: PluginManifest, entries: [String: JsonValue]) -> Bool {
         var validPatch: [String: JsonValue] = [:]
-        for (k, v) in entries {
-            if validateConfigEntry(manifest: manifest, key: k, value: v) {
-                validPatch[k] = v
-            }
-        }
+        for (k, v) in entries where validateConfigEntry(manifest: manifest, key: k, value: v) { validPatch[k] = v }
         if validPatch.isEmpty { return false }
-
         let reconciledPatch = reconcileConfigAliases(validPatch)
         var next = readConfig(baseDir: baseDir, manifest: manifest)
-        for (k, v) in reconciledPatch {
-            next[k] = v
-        }
+        for (k, v) in reconciledPatch { next[k] = v }
         next = reconcileConfigAliases(next)
         let cfgPath = (baseDir as NSString).appendingPathComponent("config.json")
-        do {
-            try atomicWriteJsonObject(next, toFile: cfgPath)
-            return true
-        } catch {
-            return false
-        }
+        do { try atomicWriteJsonObject(next, toFile: cfgPath); return true } catch { return false }
     }
 
     static func updateConfigSetting(baseDir: String, manifest: PluginManifest, key: String, value: JsonValue) -> Bool {
-        return updateConfigBatch(baseDir: baseDir, manifest: manifest, entries: [key: value])
+        updateConfigBatch(baseDir: baseDir, manifest: manifest, entries: [key: value])
     }
 
     static func getDefaultNativePluginDir() -> String {
-        if let envOverride = ProcessInfo.processInfo.environment["AG_PRISM_PLUGIN_DIR"],
-           !envOverride.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return URL(fileURLWithPath: envOverride.trimmingCharacters(in: .whitespacesAndNewlines)).standardizedFileURL.path
+        if let e = ProcessInfo.processInfo.environment["AG_PRISM_PLUGIN_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines), !e.isEmpty {
+            return URL(fileURLWithPath: e).standardizedFileURL.path
         }
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        return (((home as NSString).appendingPathComponent(".gemini/config/plugins")) as NSString)
-            .appendingPathComponent("obsidian-prism")
+        return (((FileManager.default.homeDirectoryForCurrentUser.path as NSString).appendingPathComponent(".gemini/config/plugins")) as NSString).appendingPathComponent("obsidian-prism")
     }
 
     static func readNativeDaemonPid(pluginDir: String) -> Int32? {
-        guard !pluginDir.isEmpty else { return nil }
-        let pidPath = (pluginDir as NSString).appendingPathComponent(".daemon.pid")
-        guard let raw = try? String(contentsOfFile: pidPath, encoding: .utf8) else { return nil }
+        guard !pluginDir.isEmpty, let raw = try? String(contentsOfFile: (pluginDir as NSString).appendingPathComponent(".daemon.pid"), encoding: .utf8) else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return nil }
         if let plainPid = Int32(trimmed), plainPid > 0 { return plainPid }
-        if trimmed.hasPrefix("{"),
-           let obj = try? MiniJson.parseObject(trimmed),
-           let pidVal = obj["pid"] {
-            if case .int(let n) = pidVal, n > 0 && n <= Int64(Int32.max) {
-                return Int32(n)
-            }
-            if case .double(let d) = pidVal, d > 0 && d <= Double(Int32.max) {
-                return Int32(d)
-            }
+        if trimmed.hasPrefix("{"), let obj = try? MiniJson.parseObject(trimmed), let pidVal = obj["pid"] {
+            if case .int(let n) = pidVal, n > 0 && n <= Int64(Int32.max) { return Int32(n) }
+            if case .double(let d) = pidVal, d > 0 && d <= Double(Int32.max) { return Int32(d) }
         }
         return nil
     }
@@ -779,15 +693,8 @@ enum CdpHelper {
     }
 
     private static func runPsQuery(pid: Int32, format: String) -> String {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/ps")
-        proc.arguments = ["-p", "\(pid)", "-o", format]
-        do {
-            let data = try CdpHelper.readProcessOutput(proc)
-            return String(data: data, encoding: .utf8) ?? ""
-        } catch {
-            return ""
-        }
+        let proc = Process(); proc.executableURL = URL(fileURLWithPath: "/bin/ps"); proc.arguments = ["-p", "\(pid)", "-o", format]
+        return (try? CdpHelper.readProcessOutput(proc)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
     }
 
     static func isExpectedDaemonProcess(pid: Int32, pluginDir: String = "") -> Bool {
@@ -1259,13 +1166,8 @@ enum CdpHelper {
 
     static func hasPromptedForHost(pid: Int32, startTimeMs: Int64, installDir: String, pluginDir: String) -> Bool {
         guard pid > 0 else { return true }
-        if !pluginDir.isEmpty {
-            let pFile = (pluginDir as NSString).appendingPathComponent(".relaunch-prompt-state.json")
-            if stateFileMatchesHost(filePath: pFile, hostPid: pid, startTimeMs: startTimeMs) { return true }
-        }
-        if !installDir.isEmpty {
-            let iFile = (installDir as NSString).appendingPathComponent(".relaunch-prompt-state.json")
-            if stateFileMatchesHost(filePath: iFile, hostPid: pid, startTimeMs: startTimeMs) { return true }
+        for dir in [pluginDir, installDir] where !dir.isEmpty {
+            if stateFileMatchesHost(filePath: (dir as NSString).appendingPathComponent(".relaunch-prompt-state.json"), hostPid: pid, startTimeMs: startTimeMs) { return true }
         }
         return false
     }
@@ -1273,28 +1175,15 @@ enum CdpHelper {
     static func recordPromptedForHost(pid: Int32, startTimeMs: Int64, decision: String, installDir: String, pluginDir: String) {
         guard pid > 0 else { return }
         let hostKey = "\(pid):\(startTimeMs)"
-        let obj: [String: JsonValue] = [
-            "hostPid": .int(Int64(pid)),
-            "hostStartMs": .int(startTimeMs),
-            "startTimeMs": .int(startTimeMs),
-            "hostKey": .string(hostKey),
-            "key": .string(hostKey),
-            "decision": .string(decision.isEmpty ? "prompted" : decision),
-            "updatedAt": .int(nowEpochMs()),
-        ]
+        let obj: [String: JsonValue] = ["hostPid": .int(Int64(pid)), "hostStartMs": .int(startTimeMs), "startTimeMs": .int(startTimeMs), "hostKey": .string(hostKey), "key": .string(hostKey), "decision": .string(decision.isEmpty ? "prompted" : decision), "updatedAt": .int(nowEpochMs())]
         for dir in [pluginDir, installDir] where !dir.isEmpty {
             try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: nil)
-            let path = (dir as NSString).appendingPathComponent(".relaunch-prompt-state.json")
-            try? atomicWriteJsonObject(obj, toFile: path)
+            try? atomicWriteJsonObject(obj, toFile: (dir as NSString).appendingPathComponent(".relaunch-prompt-state.json"))
         }
     }
 
     static func escapeAppleScriptString(_ s: String) -> String {
-        return s
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-            .replacingOccurrences(of: "\r", with: "\\r")
-            .replacingOccurrences(of: "\n", with: "\\n")
+        s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "\r", with: "\\r").replacingOccurrences(of: "\n", with: "\\n")
     }
 
     static func normalizeAntigravityAppPath(_ rawPath: String) -> String {
@@ -1625,12 +1514,8 @@ enum CdpHelper {
     }
 
     static func readRuntimeBundle(baseDir: String, manifest: PluginManifest) throws -> String {
-        var partsContent: [String] = []
-        partsContent.reserveCapacity(manifest.parts.count)
-        for part in manifest.parts {
-            let p = (baseDir as NSString).appendingPathComponent(part)
-            partsContent.append(try String(contentsOfFile: p, encoding: .utf8))
-        }
+        var partsContent: [String] = []; partsContent.reserveCapacity(manifest.parts.count)
+        for part in manifest.parts { partsContent.append(try String(contentsOfFile: (baseDir as NSString).appendingPathComponent(part), encoding: .utf8)) }
         return partsContent.joined(separator: "\n")
     }
 
@@ -1656,7 +1541,7 @@ enum CdpHelper {
             "    try { window.__agPrismEffortSlider?.sync?.(effectiveCfg); } catch {}\n" +
             "    try { window.__agPrismThought?.sync?.(effectiveCfg); } catch {}\n" +
             "    try { if (effectiveCfg && (effectiveCfg.inlineDiff === 'off' || effectiveCfg.inlineDiff === false)) window.__agPrismInlineDiff?.destroy?.(); else window.__agPrismInlineDiff?.sync?.(effectiveCfg); } catch {}\n" +
-            "    try { if (effectiveCfg.omniModule === 'off') window.__agPrismOmni?.destroy?.(); else window.__agPrismOmni?.sync?.(effectiveCfg, window.__agPrismOmniServerMeta || null); } catch {}\n" +
+            "    try { if (effectiveCfg.omniModule !== 'on') { \(omniRemoveExpression); } else window.__agPrismOmni?.sync?.(effectiveCfg, window.__agPrismOmniServerMeta || null); } catch {}\n" +
             "    if (effectiveCfg && effectiveCfg.sidebarStudio !== 'on') {\n" +
             "      try { window.__agPrismSidebar?.sync?.(effectiveCfg, window.__agPrismSidebarMeta || null); } catch {}\n" +
             "      try { window.__agPrismSidebar?.destroy?.(); } catch {}\n      try { delete window.__agPrismSidebar; } catch {}\n" +
@@ -1672,42 +1557,26 @@ enum CdpHelper {
         return sb
     }
 
+    static let omniRemoveExpression: String = "(() => { try { window.__agPrismOmni?.destroy?.(); } catch {} try { window.__agPrismOmniBridge?.dispose?.(); } catch {} try { document.getElementById?.('ag-prism-omni-css')?.remove?.(); } catch {} try { document.querySelectorAll?.('.ag-omni-dock, .ag-omni-menu, .ag-prism-omni-menu, .ag-prism-omni-pane, [data-ag-prism-omni-owned=\"1\"], #ag-prism-aux-portal')?.forEach?.((n) => n.remove()); } catch {} try { delete window.__agPrismOmni; delete globalThis.__agPrismOmni; delete window.__agPrismOmniBridge; delete window.__agPrismOmniResolve; delete window.__agPrismOmniServerMeta; delete window.__agPrismOmniBootCfg; delete globalThis.__agPrismOmniBootCfg; delete window.__agPrismOmniDisableAutoBoot; delete globalThis.__agPrismOmniDisableAutoBoot; } catch {} return { ok: true, status: 'off' }; })()"
+
+    static func shouldEnableOmni(_ cfg: [String: JsonValue]?) -> Bool {
+        guard let cfg = cfg, let val = reconcileConfigAliases(cfg)["omniModule"] else { return false }
+        if case .bool(let b) = val { return b }
+        return val.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "on"
+    }
+
     static func buildOmniClientExpression(baseDir: String, manifest: PluginManifest) -> String {
-        let omniPath = (baseDir as NSString).appendingPathComponent("vendor/omni-viewer/omni-client.js")
-        guard let clientSource = try? String(contentsOfFile: omniPath, encoding: .utf8), !clientSource.isEmpty else {
-            return ""
-        }
-        let config = readConfig(baseDir: baseDir, manifest: manifest)
-        let cfgJson = MiniJson.stringify(.object(config), pretty: false)
+        return buildOmniClientExpression(baseDir: baseDir, cfg: readConfig(baseDir: baseDir, manifest: manifest))
+    }
+
+    static func buildOmniClientExpression(baseDir: String, cfg: [String: JsonValue]?) -> String {
+        guard shouldEnableOmni(cfg), let rawCfg = cfg,
+              let omniPath = resolveSafePluginFile(baseDir: baseDir, relPath: "vendor/omni-viewer/omni-client.js"),
+              let clientSource = try? String(contentsOfFile: omniPath, encoding: .utf8), !clientSource.isEmpty else { return "" }
+        let cfgJson = MiniJson.stringify(.object(reconcileConfigAliases(rawCfg)), pretty: false)
         let hashJson = MiniJson.stringifyString(computeHash(clientSource))
-        var sb = ""
-        sb.reserveCapacity(clientSource.count + cfgJson.count + 1024)
-        sb.append(
-            "(() => {\n" +
-            "  const href = String((typeof location !== 'undefined' && location && location.href) || '');\n" +
-            "  const ttl = String((typeof document !== 'undefined' && document && document.title) || '').trim();\n" +
-            "  if (/^(?:untitled|launchpad)$/i.test(ttl) || /\\/launchpad(?:\\.html)?(?:[?#]|$)/i.test(href)) return { ok: false, skipped: true };\n" +
-            "  if (/^(devtools:|chrome:|chrome-extension:|edge:|about:|data:|blob:|plugin:)/i.test(href)) return { ok: false, skipped: true };\n" +
-            "  if (/^https?:\\/\\/(127\\.0\\.0\\.1|localhost|\\[::1\\])(?::\\d+)?\\/(?:viewer|sandbox|stream|api)(?:[/?#]|$)/i.test(href)) return { ok: false, skipped: true };\n" +
-            "  const bootCfg = "
-        )
-        sb.append(cfgJson)
-        sb.append(";\n  const nextHash = ")
-        sb.append(hashJson)
-        sb.append(
-            ";\n  const liveCfg = (window.__agPrism && typeof window.__agPrism.getState === 'function' && window.__agPrism.getState()?.cfg) || bootCfg;\n" +
-            "  const serverMeta = window.__agPrismOmniServerMeta || null;\n" +
-            "  const prev = window.__agPrismOmni;\n" +
-            "  const reused = Boolean(prev && prev.codeHash === nextHash && typeof prev.sync === 'function');\n" +
-            "  if (!reused) {\n    try { prev?.destroy?.(); } catch {}\n    "
-        )
-        sb.append(clientSource)
-        sb.append(
-            "\n    if (window.__agPrismOmni && typeof window.__agPrismOmni === 'object') { try { window.__agPrismOmni.codeHash = nextHash; } catch {} }\n" +
-            "  }\n  try { window.__agPrismOmni?.sync?.(liveCfg, serverMeta); } catch {}\n" +
-            "  if (liveCfg && liveCfg.omniModule === 'off') return { ok: true, status: 'disabled' };\n" +
-            "  return { ok: true, status: reused ? 'synced' : (window.__agPrismOmni ? 'mounted' : 'ready') };\n})()"
-        )
+        var sb = ""; sb.reserveCapacity(clientSource.count + cfgJson.count + 1024)
+        sb.append("(() => {\n  const href = String((typeof location !== 'undefined' && location && location.href) || ''), ttl = String((typeof document !== 'undefined' && document && document.title) || '').trim();\n  if (/^(?:untitled|launchpad)$/i.test(ttl) || /\\/launchpad(?:\\.html)?(?:[?#]|$)/i.test(href) || /^(devtools:|chrome:|chrome-extension:|edge:|about:|data:|blob:|plugin:)/i.test(href) || /^https?:\\/\\/(127\\.0\\.0\\.1|localhost|\\[::1\\])(?::\\d+)?\\/(?:viewer|sandbox|stream|api)(?:[/?#]|$)/i.test(href)) return { ok: false, skipped: true };\n  const bootCfg = \(cfgJson), nextHash = \(hashJson), liveCfg = (window.__agPrism && typeof window.__agPrism.getState === 'function' && window.__agPrism.getState()?.cfg) || bootCfg;\n  if (liveCfg && liveCfg.omniModule !== 'on') { try { \(omniRemoveExpression); } catch {} return { ok: true, status: 'off' }; }\n  const serverMeta = window.__agPrismOmniServerMeta || null, prev = window.__agPrismOmni, reused = Boolean(prev && prev.codeHash === nextHash && typeof prev.sync === 'function');\n  if (!reused) { try { prev?.destroy?.(); } catch {}\n    \(clientSource)\n    if (window.__agPrismOmni && typeof window.__agPrismOmni === 'object') { try { window.__agPrismOmni.codeHash = nextHash; } catch {} }\n  }\n  try { window.__agPrismOmni?.sync?.(liveCfg, serverMeta); } catch {}\n  return { ok: true, status: reused ? 'synced' : (window.__agPrismOmni ? 'mounted' : 'ready') };\n})()")
         return sb
     }
 
@@ -1864,13 +1733,9 @@ enum CdpHelper {
     """
 
     static func shouldEnableInlineDiff(_ cfg: [String: JsonValue]?) -> Bool {
-        guard let cfg = cfg else { return true }
-        let reconciled = reconcileConfigAliases(cfg)
-        guard let val = reconciled["inlineDiff"] else { return true }
+        guard let cfg = cfg, let val = reconcileConfigAliases(cfg)["inlineDiff"] else { return true }
         if case .bool(let b) = val { return b }
-        if let s = val.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !s.isEmpty {
-            return s != "off" && s != "false" && s != "0" && s != "none"
-        }
+        if let s = val.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !s.isEmpty { return s != "off" && s != "false" && s != "0" && s != "none" }
         return true
     }
 

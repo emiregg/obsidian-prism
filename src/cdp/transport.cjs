@@ -1,8 +1,50 @@
 // Chrome DevTools Protocol (CDP) WebSocket 会话与目标过滤传输层（零内部依赖）
 'use strict';
 
+const LOOPBACK_WS_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
+function assertLoopbackWsUrl(wsUrl) {
+  const raw = String(wsUrl || '').trim();
+  if (!raw) throw new Error('Invalid CDP WebSocket URL: empty');
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new Error('Invalid CDP WebSocket URL');
+  }
+  if (u.protocol !== 'ws:' && u.protocol !== 'wss:') {
+    throw new Error(`Rejected non-WebSocket CDP protocol: ${u.protocol}`);
+  }
+  if (u.username || u.password) {
+    throw new Error('Rejected CDP WebSocket URL with embedded credentials');
+  }
+  const authStart = raw.indexOf('://');
+  if (authStart >= 0) {
+    const rest = raw.slice(authStart + 3);
+    const authEnd = rest.search(/[/?#]/);
+    const authority = authEnd >= 0 ? rest.slice(0, authEnd) : rest;
+    if (authority.includes('@')) {
+      throw new Error('Rejected CDP WebSocket URL with embedded credentials');
+    }
+  }
+  const host = String(u.hostname || '').toLowerCase();
+  if (!LOOPBACK_WS_HOSTS.has(host)) {
+    throw new Error(`Rejected non-loopback CDP WebSocket host: ${host || '(empty)'}`);
+  }
+  return u.href;
+}
+
+function isLoopbackWsUrl(wsUrl) {
+  try {
+    assertLoopbackWsUrl(wsUrl);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function isEligibleTarget(target) {
-  if (!target || target.type !== 'page' || !target.webSocketDebuggerUrl) return false;
+  if (!target || target.type !== 'page') return false;
   const url = String(target.url || '').trim();
   const title = String(target.title || '').trim();
   if (!url) return false;
@@ -71,21 +113,30 @@ function isSwarmSidecarUrl(rawUrl) {
 
 async function listPages(port) {
   const res = await fetch(`http://127.0.0.1:${port}/json/list`, {
+    redirect: 'error',
     signal: AbortSignal.timeout(2000),
   });
+  if (!res || !res.ok || res.redirected || (typeof res.status === 'number' && res.status !== 200)) {
+    throw new Error(`CDP /json/list HTTP ${res?.status ?? 'error'}`);
+  }
   const targets = await res.json();
-  return targets.filter(isEligibleTarget);
+  if (!Array.isArray(targets)) return [];
+  return targets.filter((t) => isEligibleTarget(t) && isLoopbackWsUrl(t.webSocketDebuggerUrl));
 }
 
 async function listSwarmTargets(port) {
   const res = await fetch(`http://127.0.0.1:${port}/json/list`, {
+    redirect: 'error',
     signal: AbortSignal.timeout(2000),
   });
+  if (!res || !res.ok || res.redirected || (typeof res.status === 'number' && res.status !== 200)) {
+    throw new Error(`CDP /json/list HTTP ${res?.status ?? 'error'}`);
+  }
   const targets = await res.json();
   if (!Array.isArray(targets)) return [];
   return targets
     .filter((t) => {
-      if (!t || (t.type !== 'iframe' && t.type !== 'page') || !t.webSocketDebuggerUrl) return false;
+      if (!t || (t.type !== 'iframe' && t.type !== 'page') || !isLoopbackWsUrl(t.webSocketDebuggerUrl)) return false;
       return isSwarmSidecarUrl(t.url);
     })
     .map((t) => ({
@@ -98,11 +149,13 @@ async function listSwarmTargets(port) {
 async function getBrowserWsUrl(port) {
   try {
     const res = await fetch(`http://127.0.0.1:${port}/json/version`, {
+      redirect: 'error',
       signal: AbortSignal.timeout(1500),
     });
-    if (!res.ok) return null;
+    if (!res || !res.ok || res.redirected || (typeof res.status === 'number' && res.status !== 200)) return null;
     const info = await res.json();
-    return typeof info?.webSocketDebuggerUrl === 'string' ? info.webSocketDebuggerUrl : null;
+    const wsUrl = typeof info?.webSocketDebuggerUrl === 'string' ? info.webSocketDebuggerUrl : '';
+    return isLoopbackWsUrl(wsUrl) ? wsUrl : null;
   } catch {
     return null;
   }
@@ -171,7 +224,14 @@ class CdpSession {
 
   static connect(wsUrl, timeoutMs = 3000) {
     return new Promise((resolve, reject) => {
-      const ws = new WebSocket(wsUrl);
+      let safeWsUrl;
+      try {
+        safeWsUrl = assertLoopbackWsUrl(wsUrl);
+      } catch (err) {
+        reject(err);
+        return;
+      }
+      const ws = new WebSocket(safeWsUrl);
       const timer = setTimeout(() => {
         try {
           ws.close();
@@ -323,6 +383,8 @@ class CdpSession {
 }
 
 module.exports = {
+  assertLoopbackWsUrl,
+  isLoopbackWsUrl,
   isEligibleTarget,
   redactSensitiveUrl,
   isSwarmSidecarUrl,

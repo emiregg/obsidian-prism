@@ -10,8 +10,11 @@ import { fileURLToPath } from 'node:url';
 
 import {
   UpdateService,
+  GITHUB_REPO,
   LATEST_RELEASE_API,
   RELEASES_LIST_API,
+  RELEASES_PAGE_URL,
+  TRUSTED_RELEASE_HOSTS,
   compareSemver,
   isTrustedReleaseAssetUrl,
   normalizeUpdateChannel,
@@ -193,55 +196,49 @@ test('compareSemver handles v-prefix, prereleases, build metadata, and invalid i
   assert.equal(compareSemver(null, '1.0.3'), 0);
 });
 
-test('isTrustedReleaseAssetUrl & multi-hop redirect guard reject untrusted protocols, hosts, private IPs, and >5 redirects', async () => {
-  assert.equal(isTrustedReleaseAssetUrl('https://api.github.com/repos/RMvdesi/obsidian-prism/releases/latest'), true);
-  assert.equal(isTrustedReleaseAssetUrl('https://github.com/RMvdesi/obsidian-prism/releases/download/v1.0.4/obsidian-prism-installer.exe'), true);
-  assert.equal(isTrustedReleaseAssetUrl('https://objects.githubusercontent.com/github-production-release-asset/123'), true);
-  assert.equal(isTrustedReleaseAssetUrl('https://release-assets.githubusercontent.com/abc'), true);
-  assert.equal(isTrustedReleaseAssetUrl('https://github-releases.githubusercontent.com/xyz'), true);
+test('isTrustedReleaseAssetUrl & UpdateService fail closed offline with empty upstream host allowlist', async () => {
+  assert.equal(GITHUB_REPO, '');
+  assert.equal(LATEST_RELEASE_API, '');
+  assert.equal(RELEASES_LIST_API, '');
+  assert.equal(RELEASES_PAGE_URL, '');
+  assert.deepEqual(TRUSTED_RELEASE_HOSTS, []);
 
-  assert.equal(isTrustedReleaseAssetUrl('http://github.com/RMvdesi/obsidian-prism'), false);
-  assert.equal(isTrustedReleaseAssetUrl('https://evil.com/installer.exe'), false);
-  assert.equal(isTrustedReleaseAssetUrl('https://sub.github.com/file'), false);
-  assert.equal(isTrustedReleaseAssetUrl('https://127.0.0.1/file'), false);
-  assert.equal(isTrustedReleaseAssetUrl('https://169.254.169.254/latest'), false);
-  assert.equal(isTrustedReleaseAssetUrl('https://user:pass@github.com/file'), false);
-  assert.equal(isTrustedReleaseAssetUrl('https://github.com:8443/file'), false);
-  assert.equal(isTrustedReleaseAssetUrl('file:///C:/Windows/System32/calc.exe'), false);
+  // All remote release URLs (including former upstream RMvdesi GitHub URLs and untrusted hosts) are rejected offline
+  for (const url of [
+    'https://api.github.com/repos/RMvdesi/obsidian-prism/releases/latest',
+    'https://github.com/RMvdesi/obsidian-prism/releases/download/v1.0.4/obsidian-prism-installer.exe',
+    'https://objects.githubusercontent.com/github-production-release-asset/123',
+    'https://release-assets.githubusercontent.com/abc',
+    'https://github-releases.githubusercontent.com/xyz',
+    'http://github.com/RMvdesi/obsidian-prism',
+    'https://evil.com/installer.exe',
+    'https://sub.github.com/file',
+    'https://127.0.0.1/file',
+    'https://169.254.169.254/latest',
+    'https://user:pass@github.com/file',
+    'https://github.com:8443/file',
+    'file:///C:/Windows/System32/calc.exe',
+  ]) {
+    assert.equal(isTrustedReleaseAssetUrl(url), false, `Expected URL rejected offline: ${url}`);
+  }
 
-  // Redirect to untrusted third-party domain must be blocked
-  const svcEvilRedirect = new UpdateService({
-    fetchFn: async () => ({
-      status: 302,
-      ok: false,
-      headers: new Map([['location', 'https://evil-cdn.example.com/payload.exe']]),
-      body: { cancel: async () => {} },
-    }),
-  });
-  const badRes = await svcEvilRedirect.checkForUpdates({ force: true });
-  assert.equal(badRes.ok, false);
-  assert.equal(badRes.error, 'untrusted_redirect_url');
-
-  // >5 trusted redirects must fail with too_many_redirects
-  let hop = 0;
-  const svcTooMany = new UpdateService({
+  let fetchCalls = 0;
+  const svc = new UpdateService({
     fetchFn: async () => {
-      hop += 1;
-      return {
-        status: 302,
-        ok: false,
-        headers: new Map([['location', `https://objects.githubusercontent.com/hop-${hop}`]]),
-        body: { cancel: async () => {} },
-      };
+      fetchCalls += 1;
+      return { ok: true, status: 200, json: async () => ({}) };
     },
   });
-  const loopRes = await svcTooMany.checkForUpdates({ force: true });
-  assert.equal(loopRes.ok, false);
-  assert.equal(loopRes.error, 'too_many_redirects');
-  assert.equal(hop, 6);
+  await assert.rejects(() => svc._trustedFetch('https://api.github.com/repos/RMvdesi/obsidian-prism/releases/latest'), /updates_disabled_offline/);
+  const chk = await svc.checkForUpdates({ force: true });
+  assert.equal(chk.ok, true);
+  assert.equal(chk.disabled, true);
+  assert.equal(chk.offline, true);
+  assert.equal(chk.hasUpdate, false);
+  assert.equal(fetchCalls, 0);
 });
 
-test('parseSha256Sums & SHA-256 verification pass on valid payload and delete file on sha256_mismatch', async () => {
+test('parseSha256Sums parses valid lines, UpdateService applyReleaseUpdate fails closed offline, and _cleanupStaleTempDirs cleans stale dirs', async () => {
   const hashA = 'a'.repeat(64);
   const hashB = 'B'.repeat(64);
   const sums = parseSha256Sums([
@@ -255,208 +252,40 @@ test('parseSha256Sums & SHA-256 verification pass on valid payload and delete fi
 
   const tmpRoot = makeTempDir('prism-upd-sha-');
   try {
-    const validPayload = Buffer.from('MZ-valid-installer-bytes');
-    const validHash = crypto.createHash('sha256').update(validPayload).digest('hex');
-    const spawnCalls = [];
-    let unrefCalled = 0;
-
-    // 1) Valid SHA256SUMS.txt fallback (when asset.digest omitted)
-    const svcValid = new UpdateService({
-      platform: 'win32',
-      currentVersion: '1.0.3',
-      tmpRoot,
-      spawnFn: (cmd, args, opts) => {
-        spawnCalls.push({ cmd, args, opts });
-        return { unref: () => { unrefCalled += 1; } };
-      },
-      fetchFn: async (url) => {
-        if (url.endsWith('/releases/latest')) {
-          return {
-            ok: true,
-            status: 200,
-            json: async () => ({
-              tag_name: 'v1.0.4',
-              draft: false,
-              prerelease: false,
-              html_url: 'https://github.com/RMvdesi/obsidian-prism/releases/tag/v1.0.4',
-              assets: [
-                {
-                  name: 'obsidian-prism-installer.exe',
-                  browser_download_url: 'https://github.com/RMvdesi/obsidian-prism/releases/download/v1.0.4/obsidian-prism-installer.exe',
-                },
-                {
-                  name: 'SHA256SUMS.txt',
-                  browser_download_url: 'https://github.com/RMvdesi/obsidian-prism/releases/download/v1.0.4/SHA256SUMS.txt',
-                },
-              ],
-            }),
-          };
-        }
-        if (url.endsWith('/SHA256SUMS.txt')) {
-          return {
-            ok: true,
-            status: 200,
-            headers: new Map(),
-            arrayBuffer: async () => Buffer.from(`${validHash}  obsidian-prism-installer.exe\n`, 'utf8'),
-          };
-        }
-        return {
-          ok: true,
-          status: 200,
-          headers: new Map([['content-length', String(validPayload.length)]]),
-          arrayBuffer: async () => validPayload,
-        };
-      },
-    });
-
-    const okApply = await svcValid.applyReleaseUpdate({ confirm: true, auto: false });
-    assert.equal(okApply.ok, true);
-    assert.equal(okApply.applied, true);
-    assert.equal(okApply.scheduled, true);
-    assert.equal(okApply.hotReloadExpected, true);
-    assert.equal(okApply.needsHardReloadHint, true);
-    assert.equal(okApply.mode, 'installer');
-    assert.equal(okApply.targetVersion, '1.0.4');
-    assert.equal(okApply.sha256Verified, true);
-    assert.equal(spawnCalls.length, 1);
-    assert.deepEqual(spawnCalls[0].args, ['--install', '--silent', '--no-relaunch-prompt']);
-    assert.equal(spawnCalls[0].opts.detached, true);
-    assert.equal(spawnCalls[0].opts.windowsHide, true);
-    assert.equal(unrefCalled, 1);
-
-    // 2) Tampered binary with asset.digest must fail with sha256_mismatch, delete temp dir/file, and record failed auto tag
-    const tamperRoot = makeTempDir('prism-upd-tamper-');
-    let tamperSpawned = 0;
-    const svcTamper = new UpdateService({
-      platform: 'win32',
-      currentVersion: '1.0.3',
-      tmpRoot: tamperRoot,
-      spawnFn: () => {
-        tamperSpawned += 1;
-        return { unref: () => {} };
-      },
-      fetchFn: async (url) => {
-        if (url.endsWith('/releases/latest')) {
-          return {
-            ok: true,
-            status: 200,
-            json: async () => ({
-              tag_name: 'v1.0.5',
-              draft: false,
-              prerelease: false,
-              html_url: 'https://github.com/RMvdesi/obsidian-prism/releases/tag/v1.0.5',
-              assets: [
-                {
-                  name: 'obsidian-prism-installer.exe',
-                  digest: `sha256:${'f'.repeat(64)}`,
-                  browser_download_url: 'https://objects.githubusercontent.com/tampered.exe',
-                },
-              ],
-            }),
-          };
-        }
-        return {
-          ok: true,
-          status: 200,
-          headers: new Map(),
-          arrayBuffer: async () => Buffer.from('corrupted-payload'),
-        };
-      },
-    });
-    const badApply = await svcTamper.applyReleaseUpdate({ confirm: true, auto: true });
-    assert.equal(badApply.ok, false);
-    assert.equal(badApply.applied, false);
-    assert.equal(badApply.error, 'sha256_mismatch');
-    assert.equal(tamperSpawned, 0);
-    assert.deepEqual(fs.readdirSync(tamperRoot), [], 'Tampered installer temp directory must be deleted immediately');
-
-    // Subsequent auto apply for the same failed tag must be skipped without re-downloading
-    const retryAuto = await svcTamper.applyReleaseUpdate({ confirm: true, auto: true });
-    assert.equal(retryAuto.ok, false);
-    assert.equal(retryAuto.skippedFailedTag, true);
-    fs.rmSync(tamperRoot, { recursive: true, force: true });
-
-    // 3) Fail-closed when SHA-256 is unavailable (no digest and no SHA256SUMS.txt): must refuse BEFORE downloading .exe or spawning
-    let exeDownloaded = false;
-    let noShaSpawned = 0;
-    const svcNoSha = new UpdateService({
+    let fetchCalls = 0;
+    let spawnCalls = 0;
+    const svc = new UpdateService({
       platform: 'win32',
       currentVersion: '1.0.3',
       tmpRoot,
       spawnFn: () => {
-        noShaSpawned += 1;
+        spawnCalls += 1;
         return { unref: () => {} };
       },
-      fetchFn: async (url) => {
-        if (url.endsWith('/releases/latest')) {
-          return {
-            ok: true,
-            status: 200,
-            json: async () => ({
-              tag_name: 'v1.0.6',
-              draft: false,
-              prerelease: false,
-              html_url: 'https://github.com/RMvdesi/obsidian-prism/releases/tag/v1.0.6',
-              assets: [
-                {
-                  name: 'obsidian-prism-installer.exe',
-                  browser_download_url: 'https://github.com/RMvdesi/obsidian-prism/releases/download/v1.0.6/obsidian-prism-installer.exe',
-                },
-              ],
-            }),
-          };
-        }
-        exeDownloaded = true;
-        return { ok: true, status: 200, headers: new Map(), arrayBuffer: async () => Buffer.from('MZ') };
+      fetchFn: async () => {
+        fetchCalls += 1;
+        return { ok: true, status: 200, json: async () => ({}) };
       },
     });
-    const noShaRes = await svcNoSha.applyReleaseUpdate({ confirm: true, auto: false });
-    assert.equal(noShaRes.ok, false);
-    assert.equal(noShaRes.applied, false);
-    assert.equal(noShaRes.error, 'sha256_unavailable');
-    assert.equal(exeDownloaded, false, 'Must NEVER download .exe when expectedSha256 is unavailable');
-    assert.equal(noShaSpawned, 0, 'Must NEVER spawn .exe when expectedSha256 is unavailable');
 
-    // 4) _selectReleaseAssets locks github.com URLs to /RMvdesi/obsidian-prism/releases/, refuses symlink tmpRoot, and cleans stale temp dirs
-    const selWrongRepo = svcNoSha._selectReleaseAssets({
+    const applyRes = await svc.applyReleaseUpdate({ confirm: true, auto: false });
+    assert.equal(applyRes.ok, false);
+    assert.equal(applyRes.applied, false);
+    assert.equal(applyRes.error, 'updates_disabled_offline');
+    assert.equal(fetchCalls, 0);
+    assert.equal(spawnCalls, 0);
+
+    // _selectReleaseAssets rejects all remote URLs offline and returns empty releaseUrl
+    const selWrongRepo = svc._selectReleaseAssets({
       html_url: 'https://github.com/evil/other/releases/tag/v1.0.6',
       assets: [
         { name: 'obsidian-prism-installer.exe', browser_download_url: 'https://github.com/evil/other/releases/download/v1.0.6/obsidian-prism-installer.exe' },
         { name: 'SHA256SUMS.txt', browser_download_url: 'https://github.com/evil/other/releases/download/v1.0.6/SHA256SUMS.txt' },
       ],
     });
-    assert.equal(selWrongRepo.downloadUrl, null, 'Wrong github.com repo path must be rejected');
-    assert.equal(selWrongRepo.shaAsset, null, 'Wrong github.com repo SHA256SUMS.txt must be rejected');
-    assert.equal(selWrongRepo.releaseUrl, 'https://github.com/RMvdesi/obsidian-prism/releases');
-
-    const svcSymTmp = new UpdateService({
-      platform: 'win32',
-      currentVersion: '1.0.3',
-      tmpRoot,
-      lstatSyncFn: (p) => (p === tmpRoot ? { isSymbolicLink: () => true, isDirectory: () => false } : fs.lstatSync(p)),
-      fetchFn: async (url) => {
-        if (url.endsWith('/releases/latest')) {
-          return {
-            ok: true,
-            status: 200,
-            json: async () => ({
-              tag_name: 'v1.0.7',
-              draft: false,
-              prerelease: false,
-              assets: [{
-                name: 'obsidian-prism-installer.exe',
-                digest: `sha256:${validHash}`,
-                browser_download_url: 'https://github.com/RMvdesi/obsidian-prism/releases/download/v1.0.7/obsidian-prism-installer.exe',
-              }],
-            }),
-          };
-        }
-        return { ok: true, status: 200, headers: new Map(), arrayBuffer: async () => validPayload };
-      },
-    });
-    const symTmpRes = await svcSymTmp.applyReleaseUpdate({ confirm: true, auto: false });
-    assert.equal(symTmpRes.ok, false);
-    assert.equal(symTmpRes.error, 'refused_symlink_tmproot');
+    assert.equal(selWrongRepo.downloadUrl, null);
+    assert.equal(selWrongRepo.shaAsset, null);
+    assert.equal(selWrongRepo.releaseUrl, '');
 
     const cleanRoot = makeTempDir('prism-upd-clean-');
     try {
@@ -482,68 +311,35 @@ test('parseSha256Sums & SHA-256 verification pass on valid payload and delete fi
   }
 });
 
-test('UpdateService enforces TTL cache, force refresh, single-flight lock, draft/prerelease skip, and macOS manual mode', async () => {
-  let now = 1_000_000;
+test('UpdateService returns deterministic offline-disabled status with zero network fetches across platforms', async () => {
   let fetchCount = 0;
-  let releasePayload = {
-    tag_name: 'v1.0.4',
-    draft: false,
-    prerelease: false,
-    html_url: 'https://github.com/RMvdesi/obsidian-prism/releases/tag/v1.0.4',
-    assets: [
-      {
-        name: 'Obsidian-Prism-macOS-universal.dmg',
-        browser_download_url: 'https://github.com/RMvdesi/obsidian-prism/releases/download/v1.0.4/Obsidian-Prism-macOS-universal.dmg',
-      },
-    ],
-  };
-
   const svcMac = new UpdateService({
     platform: 'darwin',
     currentVersion: '1.0.3',
-    checkTtlMs: 6 * 60 * 60 * 1000,
-    manualCooldownMs: 10_000,
-    nowFn: () => now,
     fetchFn: async () => {
       fetchCount += 1;
-      await new Promise((r) => setTimeout(r, 15));
-      return { ok: true, status: 200, json: async () => releasePayload };
+      return { ok: true, status: 200, json: async () => ({}) };
     },
   });
 
-  // Concurrent single-flight lock: two parallel checks hit fetch only once
-  const [r1, r2] = await Promise.all([svcMac.checkForUpdates(), svcMac.checkForUpdates()]);
-  assert.equal(fetchCount, 1);
-  assert.equal(r1.hasUpdate, true);
-  assert.equal(r2.hasUpdate, true);
+  const [r1, r2] = await Promise.all([svcMac.checkForUpdates(), svcMac.checkForUpdates({ force: true })]);
+  assert.equal(fetchCount, 0);
+  assert.equal(r1.ok, true);
+  assert.equal(r1.disabled, true);
+  assert.equal(r1.offline, true);
+  assert.equal(r1.hasUpdate, false);
+  assert.equal(r1.releaseUrl, '');
+  assert.equal(r2.disabled, true);
+  assert.equal(r2.hasUpdate, false);
 
-  // Within 6h TTL -> cached hit
-  now += 60_000;
-  const rCached = await svcMac.checkForUpdates();
-  assert.equal(fetchCount, 1);
-  assert.equal(rCached.cached, true);
-
-  // force: true bypasses 6h cache
-  const rForced = await svcMac.checkForUpdates({ force: true });
-  assert.equal(fetchCount, 2);
-  assert.equal(rForced.hasUpdate, true);
-
-  // macOS applyReleaseUpdate returns manualRequired: true without spawning or overwriting
   const macApply = await svcMac.applyReleaseUpdate({ confirm: true, auto: false });
-  assert.equal(macApply.ok, true);
+  assert.equal(macApply.ok, false);
   assert.equal(macApply.applied, false);
-  assert.equal(macApply.manualRequired, true);
-  assert.equal(macApply.mode, 'manual');
-  assert.ok(macApply.downloadUrl.endsWith('.dmg'));
-
-  // Draft / prerelease must be skipped
-  releasePayload = { tag_name: 'v2.0.0-rc.1', draft: false, prerelease: true, assets: [] };
-  const rPre = await svcMac.checkForUpdates({ force: true });
-  assert.equal(rPre.hasUpdate, false);
-  assert.equal(rPre.skippedPrerelease, true);
+  assert.equal(macApply.error, 'updates_disabled_offline');
+  assert.equal(fetchCount, 0);
 });
 
-test('PrismDaemon honors autoUpdate=off/on, exposes update-status/check-update/apply-update RPCs, detects hard reload files, and packaging includes update-service.mjs', async () => {
+test('PrismDaemon disables auto-update & remote git sync offline, forwards REPO_BINDING flags, and packaging includes update-service.mjs', async () => {
   const workDir = makeTempDir('prism-daemon-upd-');
   try {
     // 1. Verify packaging manifest includes sidecars/daemon/update-service.mjs
@@ -553,7 +349,7 @@ test('PrismDaemon honors autoUpdate=off/on, exposes update-status/check-update/a
       'Installer payload must include native-plugin/sidecars/daemon/update-service.mjs'
     );
 
-    // 2. Standalone daemon with autoUpdate='off' (default) vs 'on'
+    // 2. Standalone daemon always runs offline-disabled update checks & apply-update
     const pluginDir = path.join(workDir, 'plugin');
     fs.mkdirSync(pluginDir, { recursive: true });
     for (const f of ['cdp.js', 'style.css', 'ui-runtime.js']) {
@@ -580,30 +376,28 @@ test('PrismDaemon honors autoUpdate=off/on, exposes update-status/check-update/a
     const fakeUpdateSvc = {
       currentVersion: '1.0.3',
       applying: false,
-      _checked: false,
       getStatus() {
         return {
           ok: true,
+          disabled: true,
+          offline: true,
           currentVersion: '1.0.3',
-          latestVersion: this._checked ? '1.0.4' : '1.0.3',
-          latestTag: this._checked ? 'v1.0.4' : null,
-          hasUpdate: this._checked,
-          mode: 'installer',
-          hotReloadCapable: true,
-          manualRequired: false,
-          releaseUrl: 'https://github.com/RMvdesi/obsidian-prism/releases',
+          latestVersion: '1.0.3',
+          latestTag: null,
+          hasUpdate: false,
+          mode: 'offline',
+          releaseUrl: '',
           downloadUrl: null,
-          checkedAt: this._checked ? 123456 : null,
+          checkedAt: null,
           lastError: null,
         };
       },
       async checkForUpdates() {
-        this._checked = true;
         return this.getStatus();
       },
-      async applyReleaseUpdate({ confirm, auto }) {
+      async applyReleaseUpdate() {
         applyCalls += 1;
-        return { ok: true, applied: true, scheduled: true, hotReloadExpected: true, needsHardReloadHint: true, mode: 'installer', targetVersion: '1.0.4', confirm, auto };
+        return { ok: false, applied: false, error: 'updates_disabled_offline' };
       },
     };
 
@@ -617,86 +411,52 @@ test('PrismDaemon honors autoUpdate=off/on, exposes update-status/check-update/a
     assert.equal(daemon.cdp.DEFAULT_CONFIG.autoUpdate, 'off');
     const st0 = await daemon.executeRepoAction({ action: 'update-status' });
     assert.equal(st0.ok, true);
+    assert.equal(st0.disabled, true);
+    assert.equal(st0.offline, true);
     assert.equal(st0.autoUpdate, 'off');
+    assert.equal(st0.releaseUrl, '');
 
-    // Background check with autoUpdate='off' MUST NOT trigger applyReleaseUpdate
+    // Background check never applies even if autoUpdate is toggled in config
     const bgOff = await daemon.runUpdateCheck({ force: true, allowAutoApply: true });
-    assert.equal(bgOff.hasUpdate, true);
-    assert.equal(applyCalls, 0, 'Must never auto-apply update when autoUpdate is off');
+    assert.equal(bgOff.disabled, true);
+    assert.equal(bgOff.hasUpdate, false);
+    assert.equal(applyCalls, 0);
 
-    // Switch autoUpdate='on' -> background check MUST auto-apply
     daemon.updateConfigSetting('autoUpdate', 'on');
     const bgOn = await daemon.runUpdateCheck({ force: true, allowAutoApply: true });
-    assert.equal(bgOn.autoUpdate, 'on');
-    assert.equal(applyCalls, 1, 'Must auto-apply update when autoUpdate is on');
+    assert.equal(bgOn.disabled, true);
+    assert.equal(bgOn.hasUpdate, false);
+    assert.equal(applyCalls, 0, 'Offline mode must never auto-apply updates');
 
-    // Manual apply-update RPC requires confirm: true
-    const deniedApply = await daemon.executeRepoAction({ action: 'apply-update' });
-    assert.equal(deniedApply.ok, false);
-    assert.equal(deniedApply.error, 'confirmation_required');
-    assert.equal(applyCalls, 1);
-
+    // Manual apply-update RPC always fails closed offline
     const manualApply = await daemon.executeRepoAction({ action: 'apply-update', confirm: true });
-    assert.equal(manualApply.ok, true);
-    assert.equal(manualApply.applied, true);
-    assert.equal(applyCalls, 2);
+    assert.equal(manualApply.ok, false);
+    assert.equal(manualApply.applied, false);
+    assert.equal(manualApply.disabled, true);
+    assert.equal(manualApply.offline, true);
+    assert.equal(manualApply.error, 'updates_disabled_offline');
 
-    // 3. Git repo apply-update sets needsHardReload=true when cdp.js changes
-    const remoteGit = path.join(workDir, 'remote.git');
-    const localGit = path.join(workDir, 'local-git');
-    const pusherGit = path.join(workDir, 'pusher-git');
-    execFileSync('git', ['init', '--bare', remoteGit], { stdio: 'ignore' });
-    execFileSync('git', ['clone', remoteGit, localGit], { stdio: 'ignore' });
-    execFileSync('git', ['-C', localGit, 'config', 'user.email', 'test@obsidian-prism.local'], { stdio: 'ignore' });
-    execFileSync('git', ['-C', localGit, 'config', 'user.name', 'Test'], { stdio: 'ignore' });
-    fs.writeFileSync(
-      path.join(localGit, 'cdp.js'),
-      "module.exports={PLUGIN_VERSION:'1.0.3',DEFAULT_CONFIG:{autoUpdate:'off'},SYNC_ROOT_FILES:['cdp.js'],readConfig:()=>({autoUpdate:'off'}),validateConfigEntry:()=>true,buildInjectExpression:()=>'(()=>{})()'};\n",
-      'utf8'
-    );
-    execFileSync('git', ['-C', localGit, 'add', 'cdp.js'], { stdio: 'ignore' });
-    execFileSync('git', ['-C', localGit, 'commit', '-m', 'init'], { stdio: 'ignore' });
-    const branch = execFileSync('git', ['-C', localGit, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8' }).trim();
-    execFileSync('git', ['-C', localGit, 'push', '-u', 'origin', branch], { stdio: 'ignore' });
-
-    execFileSync('git', ['clone', remoteGit, pusherGit], { stdio: 'ignore' });
-    execFileSync('git', ['-C', pusherGit, 'config', 'user.email', 'test@obsidian-prism.local'], { stdio: 'ignore' });
-    execFileSync('git', ['-C', pusherGit, 'config', 'user.name', 'Test'], { stdio: 'ignore' });
-    fs.writeFileSync(
-      path.join(pusherGit, 'cdp.js'),
-      "module.exports={PLUGIN_VERSION:'1.0.4',DEFAULT_CONFIG:{autoUpdate:'off'},SYNC_ROOT_FILES:['cdp.js'],readConfig:()=>({autoUpdate:'off'}),validateConfigEntry:()=>true,buildInjectExpression:()=>'(()=>{/*v2*/})()'};\n",
-      'utf8'
-    );
-    execFileSync('git', ['-C', pusherGit, 'add', 'cdp.js'], { stdio: 'ignore' });
-    execFileSync('git', ['-C', pusherGit, 'commit', '-m', 'core change'], { stdio: 'ignore' });
-    execFileSync('git', ['-C', pusherGit, 'push', 'origin', branch], { stdio: 'ignore' });
-
+    // 3. Git repo actions (check-update, apply-update, pull) fail closed offline without fetching/pulling remote
     const gitDaemon = new PrismDaemon({
       rootDir: pluginDir,
-      gitRepoDir: localGit,
+      gitRepoDir: workDir,
       silent: true,
       enableAutoUpdateTimer: false,
-      _testUpdateService: {
-        currentVersion: '1.0.3',
-        applying: false,
-        getStatus: () => ({ ok: true, currentVersion: '1.0.3', latestVersion: '1.0.3', hasUpdate: false, checkedAt: null }),
-        checkForUpdates: async () => ({ ok: true, currentVersion: '1.0.3', latestVersion: '1.0.3', hasUpdate: false, checkedAt: Date.now() }),
-      },
+      _testUpdateService: fakeUpdateSvc,
     });
     const gitChk = await gitDaemon.executeRepoAction({ action: 'check-update' });
     assert.equal(gitChk.ok, true);
-    assert.equal(gitChk.mode, 'git');
-    assert.equal(gitChk.hasUpdate, true);
-    assert.equal(gitChk.behind, 1);
-
-    const gitApplyDenied = await gitDaemon.executeRepoAction({ action: 'apply-update' });
-    assert.equal(gitApplyDenied.ok, false);
-    assert.equal(gitApplyDenied.error, 'confirmation_required');
+    assert.equal(gitChk.disabled, true);
+    assert.equal(gitChk.offline, true);
+    assert.equal(gitChk.hasUpdate, false);
 
     const gitApply = await gitDaemon.executeRepoAction({ action: 'apply-update', confirm: true });
-    assert.equal(gitApply.ok, true);
-    assert.equal(gitApply.updated, true);
-    assert.equal(gitApply.needsHardReload, true, 'Changing cdp.js in git diff must set needsHardReload=true');
+    assert.equal(gitApply.ok, false);
+    assert.equal(gitApply.error, 'updates_disabled_offline');
+
+    const gitPull = await gitDaemon.executeRepoAction({ action: 'pull' });
+    assert.equal(gitPull.ok, false);
+    assert.equal(gitPull.error, 'git_network_disabled_offline');
 
     // Verify REPO_BINDING forwards top-level force and manual flags
     const receivedRepoActions = [];
@@ -709,6 +469,8 @@ test('PrismDaemon honors autoUpdate=off/on, exposes update-status/check-update/a
     const fakeEntry = {
       session: fakeSession,
       mainFrameId: 'f1',
+      hasFrameTree: true,
+      sidebarHostVerified: true,
       contextFrames: new Map([[1, { isDefault: true, type: 'default', frameId: 'f1' }]]),
     };
     await daemon.handleBindingCall(fakeEntry, {
@@ -851,21 +613,27 @@ test('settings-panel & 5-language i18n render autoUpdate(off default), update co
     const autoOffBtn = sec.querySelectorAll('button[data-ag-cs-key="autoUpdate"]').find((b) => b.getAttribute('data-ag-cs-val') === '"off"');
 
     assert.equal(autoOffBtn.getAttribute('aria-pressed'), 'true', 'autoUpdate must default to off in UI');
-    assert.equal(badge.hidden, false, 'Update badge must light up when update-status finds new version');
-    assert.equal(applyBtn.hidden, false, 'Hot-reload update button must show on Windows');
+    assert.equal(bridgeCalls.some((c) => c.action === 'update-status'), false, 'Mount must not silently probe update-status');
+    assert.equal(badge.hidden, true, 'Update badge stays hidden until user explicitly checks');
     assert.ok(noteEl.textContent.includes('Ctrl+R'), 'Update note must mention Ctrl+R / Cmd+R hard reload hint');
+
+    // Explicit click on Check Update triggers check-update RPC and updates controls
+    checkBtn.click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(bridgeCalls.some((c) => c.action === 'check-update'));
+    assert.equal(badge.hidden, false, 'Update badge lights up after explicit check-update response');
+    assert.equal(applyBtn.hidden, false, 'Hot-reload update button shows when response indicates installer mode');
 
     applyBtn.click();
     await new Promise((r) => setTimeout(r, 15));
     assert.ok(bridgeCalls.some((c) => c.action === 'apply-update' && c.confirm === true));
 
-    // Switch to macOS manual mode and click Check Update -> must render safe external link
+    // Switch to macOS manual mode and click Check Update -> upstream RMvdesi GitHub link is blocked by isSafeGhUrl
     mode = 'mac';
     checkBtn.click();
     await new Promise((r) => setTimeout(r, 15));
     const macLink = sec.querySelector('[data-ag-cs-update-link="1"]');
-    assert.ok(macLink, 'macOS update must render external download link');
-    assert.equal(macLink.getAttribute('rel'), 'noopener noreferrer');
+    assert.equal(macLink, null, 'Upstream RMvdesi GitHub download link must be blocked in offline fork');
     assert.equal(applyBtn.hidden, true);
   } finally {
     if (prevDoc === undefined) delete globalThis.document;
@@ -877,61 +645,17 @@ test('settings-panel & 5-language i18n render autoUpdate(off default), update co
   }
 });
 
-test('dual update channels (stable / beta): prerelease selection, automatic stable promotion, gentle channel switch-back, cache invalidation & release.yml --prerelease', async () => {
+test('dual update channels (stable / beta): normalization, offline-disabled status, PrismDaemon channel sync & release.yml --prerelease', async () => {
   assert.equal(normalizeUpdateChannel('beta'), 'beta');
   assert.equal(normalizeUpdateChannel('stable'), 'stable');
   assert.equal(normalizeUpdateChannel('invalid'), 'stable');
 
-  const requestedUrls = [];
-  let releasesList = [
-    {
-      tag_name: 'v1.0.8-beta.1',
-      draft: true,
-      prerelease: true,
-      html_url: 'https://github.com/RMvdesi/obsidian-prism/releases/tag/v1.0.8-beta.1',
-      assets: [],
-    },
-    {
-      tag_name: 'v1.0.7-beta.1',
-      draft: false,
-      prerelease: true,
-      html_url: 'https://github.com/RMvdesi/obsidian-prism/releases/tag/v1.0.7-beta.1',
-      assets: [
-        {
-          name: 'obsidian-prism-installer.exe',
-          digest: `sha256:${'1'.repeat(64)}`,
-          browser_download_url: 'https://github.com/RMvdesi/obsidian-prism/releases/download/v1.0.7-beta.1/obsidian-prism-installer.exe',
-        },
-      ],
-    },
-    {
-      tag_name: 'v1.0.6',
-      draft: false,
-      prerelease: false,
-      html_url: 'https://github.com/RMvdesi/obsidian-prism/releases/tag/v1.0.6',
-      assets: [
-        {
-          name: 'obsidian-prism-installer.exe',
-          digest: `sha256:${'2'.repeat(64)}`,
-          browser_download_url: 'https://github.com/RMvdesi/obsidian-prism/releases/download/v1.0.6/obsidian-prism-installer.exe',
-        },
-      ],
-    },
-  ];
-  let latestStable = releasesList[2];
-
-  const mockFetch = async (url) => {
-    requestedUrls.push(url);
-    if (url === LATEST_RELEASE_API) {
-      return { ok: true, status: 200, json: async () => latestStable };
-    }
-    if (url === RELEASES_LIST_API) {
-      return { ok: true, status: 200, json: async () => releasesList };
-    }
-    return { ok: false, status: 404, json: async () => ({}) };
+  let fetchCalls = 0;
+  const mockFetch = async () => {
+    fetchCalls += 1;
+    return { ok: true, status: 200, json: async () => ({}) };
   };
 
-  // 1) Default stable channel queries /releases/latest and skips prereleases
   const svc = new UpdateService({
     platform: 'win32',
     currentVersion: '1.0.6',
@@ -939,105 +663,41 @@ test('dual update channels (stable / beta): prerelease selection, automatic stab
     fetchFn: mockFetch,
   });
   assert.equal(svc.getStatus().channel, 'stable');
-  assert.equal(svc.getStatus().isPrerelease, false);
+  assert.equal(svc.getStatus().disabled, true);
+  assert.equal(svc.getStatus().offline, true);
 
-  const st1 = await svc.checkForUpdates({ force: false });
+  const st1 = await svc.checkForUpdates({ force: true });
   assert.equal(st1.ok, true);
   assert.equal(st1.channel, 'stable');
+  assert.equal(st1.disabled, true);
   assert.equal(st1.hasUpdate, false);
-  assert.equal(st1.isPrerelease, false);
-  assert.equal(requestedUrls.at(-1), LATEST_RELEASE_API);
+  assert.equal(fetchCalls, 0);
 
-  // If /releases/latest returns a prerelease on stable channel, it must be skipped
-  latestStable = releasesList[1];
-  const stSkipPre = await svc.checkForUpdates({ force: true });
-  assert.equal(stSkipPre.hasUpdate, false);
-  assert.equal(stSkipPre.skippedPrerelease, true);
-  assert.equal(stSkipPre.isPrerelease, false);
-  latestStable = releasesList[2];
-
-  // 2) Switching to beta channel invalidates cache immediately and picks highest non-draft semver (1.0.7-beta.1 > 1.0.6, skipping 1.0.8-beta.1 draft)
   assert.equal(svc.setChannel('beta'), true);
   assert.equal(svc.getStatus().checkedAt, null, 'setChannel must invalidate cached check result');
-  const betaRes = await svc.checkForUpdates({ force: false, manual: true });
+  const betaRes = await svc.checkForUpdates({ force: true, manual: true });
   assert.equal(betaRes.ok, true);
   assert.equal(betaRes.channel, 'beta');
-  assert.equal(betaRes.hasUpdate, true);
-  assert.equal(betaRes.latestTag, 'v1.0.7-beta.1');
-  assert.equal(betaRes.latestVersion, '1.0.7-beta.1');
-  assert.equal(betaRes.isPrerelease, true);
-  assert.equal(requestedUrls.at(-1), RELEASES_LIST_API);
+  assert.equal(betaRes.disabled, true);
+  assert.equal(betaRes.hasUpdate, false);
+  assert.equal(fetchCalls, 0);
 
-  // 3) Seamless promotion: when official v1.0.7 ships (> v1.0.7-beta.2), beta channel automatically picks v1.0.7
-  releasesList = [
-    {
-      tag_name: 'v1.0.7',
-      draft: false,
-      prerelease: false,
-      html_url: 'https://github.com/RMvdesi/obsidian-prism/releases/tag/v1.0.7',
-      assets: [],
-    },
-    {
-      tag_name: 'v1.0.7-beta.2',
-      draft: false,
-      prerelease: true,
-      html_url: 'https://github.com/RMvdesi/obsidian-prism/releases/tag/v1.0.7-beta.2',
-      assets: [],
-    },
-    ...releasesList,
-  ];
-  const promotedRes = await svc.checkForUpdates({ force: true });
-  assert.equal(promotedRes.latestVersion, '1.0.7');
-  assert.equal(promotedRes.isPrerelease, false, 'Official release outranking beta must clear isPrerelease');
-
-  // 4) Gentle switch-back: user on 1.0.7-beta.1 switching back to stable must NOT downgrade to 1.0.6, and upgrades cleanly when 1.0.7 stable arrives
-  const svcOnBetaBuild = new UpdateService({
-    platform: 'win32',
-    currentVersion: '1.0.7-beta.1',
-    channel: 'stable',
-    fetchFn: mockFetch,
-  });
-  latestStable = {
-    tag_name: 'v1.0.6',
-    draft: false,
-    prerelease: false,
-    html_url: 'https://github.com/RMvdesi/obsidian-prism/releases/tag/v1.0.6',
-    assets: [],
-  };
-  const gentleNoDowngrade = await svcOnBetaBuild.checkForUpdates({ force: true });
-  assert.equal(gentleNoDowngrade.hasUpdate, false, 'Switching back to stable must never force a downgrade from 1.0.7-beta.1 to 1.0.6');
-
-  latestStable = {
-    tag_name: 'v1.0.7',
-    draft: false,
-    prerelease: false,
-    html_url: 'https://github.com/RMvdesi/obsidian-prism/releases/tag/v1.0.7',
-    assets: [],
-  };
-  const gentlePromote = await svcOnBetaBuild.checkForUpdates({ force: true });
-  assert.equal(gentlePromote.hasUpdate, true, 'Stable channel must offer upgrade once 1.0.7 official is published');
-  assert.equal(gentlePromote.latestVersion, '1.0.7');
-
-  // 5) PrismDaemon wires config.updateChannel into UpdateService & executeRepoAction / broadcastConfigRefresh
+  // PrismDaemon wires config.updateChannel into UpdateService & executeRepoAction / broadcastConfigRefresh (strictly offline)
   const workDir = makeTempDir('prism-upd-channel-daemon-');
   const pluginDir = path.join(workDir, 'plugin');
   fs.mkdirSync(pluginDir, { recursive: true });
-  let activeCfgChannel = 'stable';
   fs.writeFileSync(
     path.join(pluginDir, 'cdp.js'),
     "let ch='stable';module.exports={PLUGIN_VERSION:'1.0.6',DEFAULT_CONFIG:{autoUpdate:'off',updateChannel:'stable'},readConfig:()=>({autoUpdate:'off',updateChannel:global.__testUpdCh||ch,omniModule:'off'}),validateConfigEntry:()=>true,buildInjectExpression:()=>'(()=>{})()',buildConfigRefreshExpression:()=>'(()=>({refreshed:true}))()'};\n",
     'utf8'
   );
-  global.__testUpdCh = activeCfgChannel;
+  global.__testUpdCh = 'stable';
   try {
     const dSvc = new UpdateService({
       platform: 'win32',
       currentVersion: '1.0.6',
       fetchFn: mockFetch,
     });
-    latestStable = releasesList.find((r) => r.tag_name === 'v1.0.6');
-    releasesList = releasesList.filter((r) => r.tag_name !== 'v1.0.7');
-
     const daemon = new PrismDaemon({
       rootDir: pluginDir,
       silent: true,
@@ -1048,135 +708,54 @@ test('dual update channels (stable / beta): prerelease selection, automatic stab
     const sInit = await daemon.executeRepoAction({ action: 'check-update' });
     assert.equal(sInit.channel, 'stable');
     assert.equal(sInit.updateChannel, 'stable');
+    assert.equal(sInit.disabled, true);
     assert.equal(sInit.hasUpdate, false);
 
-    // Switch config to beta & broadcast refresh -> must sync UpdateService channel & detect 1.0.7-beta.2
-    activeCfgChannel = 'beta';
     global.__testUpdCh = 'beta';
     await daemon.broadcastConfigRefresh();
     const sBeta = await daemon.executeRepoAction({ action: 'check-update' });
     assert.equal(sBeta.channel, 'beta');
     assert.equal(sBeta.updateChannel, 'beta');
-    assert.equal(sBeta.hasUpdate, true);
-    assert.equal(sBeta.isPrerelease, true);
-    assert.equal(sBeta.latestVersion, '1.0.7-beta.2');
+    assert.equal(sBeta.disabled, true);
+    assert.equal(sBeta.hasUpdate, false);
+    assert.equal(fetchCalls, 0);
   } finally {
     delete global.__testUpdCh;
     fs.rmSync(workDir, { recursive: true, force: true });
   }
 
-  // 6) Verify .github/workflows/release.yml attaches --prerelease for hyphenated tags & supports hyphenated CHANGELOG headers
+  // Verify .github/workflows/release.yml attaches --prerelease for hyphenated tags & supports hyphenated CHANGELOG headers
   const wfYml = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'release.yml'), 'utf8');
   assert.ok(wfYml.includes('[[ "${TAG_NAME#v}" == *-* ]]'), 'release.yml must detect prerelease hyphenated tags');
   assert.ok(wfYml.includes('--prerelease'), 'release.yml must pass --prerelease to gh release');
   assert.ok(wfYml.includes('index(trimmed, "## [" ver "]") == 1'), 'release.yml must extract exact hyphenated version headers from CHANGELOG.md');
 });
 
-test('UpdateService on linux selects obsidian-prism-linux-portable.tar.gz (with fallback /linux.*\\.tar\\.gz$/i), preserves manual mode, and resolves SHA256SUMS.txt', async () => {
-  const linuxDigest = 'f38d1932efb64ce0c8cde81291a8402efdf917b4dc0fb529b5790053ab0f7573';
-  const fallbackDigest = '1111111111111111111111111111111111111111111111111111111111111111';
-  const shaUrl = 'https://github.com/RMvdesi/obsidian-prism/releases/download/v1.0.8-beta.1/SHA256SUMS.txt';
-  const linuxExactUrl =
-    'https://github.com/RMvdesi/obsidian-prism/releases/download/v1.0.8-beta.1/obsidian-prism-linux-portable.tar.gz';
-  const linuxFallbackUrl =
-    'https://github.com/RMvdesi/obsidian-prism/releases/download/v1.0.8-beta.1/obsidian-prism-linux-x64.tar.gz';
-
-  const shaSumsText = [
-    `aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111  obsidian-prism-installer.exe`,
-    `${linuxDigest}  obsidian-prism-linux-portable.tar.gz`,
-    `${fallbackDigest}  obsidian-prism-linux-x64.tar.gz`,
-  ].join('\n');
-
-  let activeRelease = {
-    tag_name: 'v1.0.8-beta.1',
-    draft: false,
-    prerelease: true,
-    html_url: 'https://github.com/RMvdesi/obsidian-prism/releases/tag/v1.0.8-beta.1',
-    assets: [
-      {
-        name: 'obsidian-prism-installer.exe',
-        browser_download_url: 'https://github.com/RMvdesi/obsidian-prism/releases/download/v1.0.8-beta.1/obsidian-prism-installer.exe',
-      },
-      {
-        name: 'obsidian-prism-linux-x64.tar.gz',
-        browser_download_url: linuxFallbackUrl,
-        digest: `sha256:${fallbackDigest}`,
-      },
-      {
-        name: 'obsidian-prism-linux-portable.tar.gz',
-        browser_download_url: linuxExactUrl,
-        digest: `sha256:${linuxDigest}`,
-      },
-      {
-        name: 'SHA256SUMS.txt',
-        browser_download_url: shaUrl,
-      },
-    ],
-  };
-
-  const mockFetch = async (url) => {
-    if (url === RELEASES_LIST_API) {
-      return { ok: true, status: 200, json: async () => [activeRelease] };
-    }
-    if (url === shaUrl) {
-      return {
-        ok: true,
-        status: 200,
-        headers: { 'content-length': String(Buffer.byteLength(shaSumsText)) },
-        arrayBuffer: async () => Buffer.from(shaSumsText, 'utf8'),
-      };
-    }
-    return { ok: false, status: 404, json: async () => ({}) };
-  };
-
+test('UpdateService on linux stays strictly offline-disabled with zero fetches and empty releaseUrl', async () => {
+  let fetchCalls = 0;
   const svcLinux = new UpdateService({
     platform: 'linux',
     currentVersion: '1.0.7',
     channel: 'beta',
-    fetchFn: mockFetch,
+    fetchFn: async () => {
+      fetchCalls += 1;
+      return { ok: true, status: 200, json: async () => [] };
+    },
   });
 
-  // 1) Prefers exact obsidian-prism-linux-portable.tar.gz even when another linux*.tar.gz appears earlier
   const st = await svcLinux.checkForUpdates({ force: true });
   assert.equal(st.ok, true);
-  assert.equal(st.hasUpdate, true);
-  assert.equal(st.mode, 'manual');
-  assert.equal(st.manualRequired, true);
-  assert.equal(st.hotReloadCapable, false);
-  assert.equal(st.assetName, 'obsidian-prism-linux-portable.tar.gz');
-  assert.equal(st.downloadUrl, linuxExactUrl);
-  assert.equal(st.expectedSha256, linuxDigest);
+  assert.equal(st.disabled, true);
+  assert.equal(st.offline, true);
+  assert.equal(st.hasUpdate, false);
+  assert.equal(st.releaseUrl, '');
+  assert.equal(st.downloadUrl, null);
 
-  // 2) applyReleaseUpdate keeps manual mode and points directly to the Linux tarball URL
   const applyRes = await svcLinux.applyReleaseUpdate({ confirm: true, auto: false });
-  assert.equal(applyRes.ok, true);
+  assert.equal(applyRes.ok, false);
   assert.equal(applyRes.applied, false);
-  assert.equal(applyRes.manualRequired, true);
-  assert.equal(applyRes.mode, 'manual');
-  assert.equal(applyRes.downloadUrl, linuxExactUrl);
-
-  // 3) When GitHub asset omits inline digest, _resolveExpectedSha256 falls back to SHA256SUMS.txt for linux tarball
-  const relNoDigest = {
-    ...activeRelease,
-    assets: activeRelease.assets.map((a) =>
-      a.name === 'obsidian-prism-linux-portable.tar.gz' ? { name: a.name, browser_download_url: a.browser_download_url } : a
-    ),
-  };
-  const selNoDigest = svcLinux._selectReleaseAssets(relNoDigest);
-  assert.equal(selNoDigest.targetAsset?.name, 'obsidian-prism-linux-portable.tar.gz');
-  assert.equal(selNoDigest.assetDigestSha256, null);
-  const resolvedSha = await svcLinux._resolveExpectedSha256(selNoDigest);
-  assert.equal(resolvedSha, linuxDigest);
-
-  // 4) Fallback regex /linux.*\.tar\.gz$/i when exact portable filename is absent
-  activeRelease = {
-    ...activeRelease,
-    assets: activeRelease.assets.filter((a) => a.name !== 'obsidian-prism-linux-portable.tar.gz'),
-  };
-  const stFallback = await svcLinux.checkForUpdates({ force: true });
-  assert.equal(stFallback.assetName, 'obsidian-prism-linux-x64.tar.gz');
-  assert.equal(stFallback.downloadUrl, linuxFallbackUrl);
-  assert.equal(stFallback.expectedSha256, fallbackDigest);
+  assert.equal(applyRes.error, 'updates_disabled_offline');
+  assert.equal(fetchCalls, 0);
 });
 
 test('isCoreDaemonReloadPath matches daemon/src/vendor sidecar ESM paths and skips pure frontend files', () => {
@@ -1284,12 +863,7 @@ test('Hot-upgrade daemon auto-restart: frontend-only pull skips restart; core/si
       fs.copyFileSync(path.join(repoDir, ...rel.split('/')), dst);
     }
 
-    // 1) 纯前端 style.css 热更且版本/通道集不变 -> 不应重启守护进程
-    fs.writeFileSync(path.join(seedDir, 'style.css'), '/* v1 css tweak */\n', 'utf8');
-    runGit(seedDir, ['add', 'style.css']);
-    runGit(seedDir, ['commit', '-m', 'css only update']);
-    runGit(seedDir, ['push', 'origin', 'main']);
-
+    // 1) Remote git pull is disabled offline and never restarts daemon
     const events1 = [];
     const daemonCss = new PrismDaemon({
       rootDir: pluginDir,
@@ -1308,22 +882,13 @@ test('Hot-upgrade daemon auto-restart: frontend-only pull skips restart; core/si
       },
     });
     const cssRes = await daemonCss.executeRepoAction({ action: 'pull' });
-    assert.equal(cssRes.ok, true);
-    assert.equal(cssRes.updated, true);
-    assert.equal(cssRes.needsHardReload, false);
-    assert.equal(cssRes.shouldRestartDaemon, false);
-    assert.equal(cssRes.daemonRestartScheduled, false);
+    assert.equal(cssRes.ok, false);
+    assert.equal(cssRes.updated, false);
+    assert.equal(cssRes.error, 'git_network_disabled_offline');
     await new Promise((r) => setTimeout(r, 30));
-    assert.equal(events1.length, 0, 'Pure frontend CSS pull must NOT restart daemon');
+    assert.equal(events1.length, 0, 'Offline pull rejection must NOT restart daemon');
 
-    // 2) vendor/pulse-dashboard/sidecars/* + 跨版本热更 -> 必须严格按 stop(skipAutoArchive) -> spawn(detached,windowsHide) -> unref -> exit(0) 重启
-    fs.writeFileSync(path.join(seedDir, 'vendor', 'pulse-dashboard', 'sidecars', 'telemetry-server.mjs'), 'export const t = 2;\n', 'utf8');
-    fs.writeFileSync(path.join(seedDir, 'package.json'), JSON.stringify({ name: 'prism-stub', version: '1.0.8' }) + '\n', 'utf8');
-    writeCdpStub(seedDir, '1.0.8', ['main', 'homeStudio', 'telemetry']);
-    runGit(seedDir, ['add', '.']);
-    runGit(seedDir, ['commit', '-m', 'upgrade to 1.0.8 with sidecar telemetry']);
-    runGit(seedDir, ['push', 'origin', 'main']);
-
+    // 2) Direct scheduleDaemonRestart enforces stop(skipAutoArchive) -> spawn(detached,windowsHide) -> unref -> exit(0) + dedup
     const order = [];
     let spawnCall = null;
     let stopArgs = null;
@@ -1358,18 +923,11 @@ test('Hot-upgrade daemon auto-restart: frontend-only pull skips restart; core/si
         order.push('stop');
         stopArgs = { cleanDom, opts };
       };
-      daemonCore.executeRepoAction({ action: 'pull' }).then((pullRes) => {
-        assert.equal(pullRes.ok, true);
-        assert.equal(pullRes.updated, true);
-        assert.equal(pullRes.needsHardReload, true);
-        assert.equal(pullRes.shouldRestartDaemon, true);
-        assert.equal(pullRes.daemonRestartScheduled, true);
-        assert.equal(pullRes.version, '1.0.8');
-        // 防重复调度
-        const dup = daemonCore.scheduleDaemonRestart({ reason: 'duplicate' });
-        assert.equal(dup.scheduled, true);
-        assert.equal(dup.alreadyScheduled, true);
-      });
+      const first = daemonCore.scheduleDaemonRestart({ reason: 'local-upgrade' });
+      assert.equal(first.scheduled, true);
+      const dup = daemonCore.scheduleDaemonRestart({ reason: 'duplicate' });
+      assert.equal(dup.scheduled, true);
+      assert.equal(dup.alreadyScheduled, true);
     });
     await doneRestart;
     assert.deepEqual(order, ['stop', 'spawn', 'unref', 'exit:0']);
@@ -1398,7 +956,7 @@ test('Hot-upgrade daemon auto-restart: frontend-only pull skips restart; core/si
         },
       });
       // 模拟外部新增 Ch14 通道并热重载 cdp.js
-      writeCdpStub(pluginDir, '1.0.8', ['main', 'homeStudio', 'telemetry', 'extraChannel']);
+      writeCdpStub(pluginDir, '1.0.7', ['main', 'homeStudio', 'telemetry', 'extraChannel']);
       daemonCh.rebuildBundle({ forceReloadCdp: true });
     });
     await chDone;

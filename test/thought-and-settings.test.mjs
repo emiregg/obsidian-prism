@@ -484,7 +484,7 @@ test('mountOrSyncSettingsSection mounts all 27 settings (including omniModule, l
     sec = doc.getElementById(settingsPanel.SETTINGS_SEC_ID);
     assert.equal(state.language, 'auto');
     assert.equal(sec.getAttribute('data-ag-cs-lang'), 'zh-CN');
-    assert.equal(state.omniModule, 'on');
+    assert.equal(state.omniModule, 'off');
     assert.equal(state.linkTarget, 'builtin');
     const statusAfterReset = sec.querySelector('[data-ag-cs-cfg-status]');
     assert.equal(statusAfterReset.getAttribute('data-tone'), 'ok');
@@ -1366,6 +1366,12 @@ test('settings-panel blocks keyboard3d when DLC is disabled/sleeping and notifie
 });
 
 test('Thought AI allowInsecureHttp passthrough, daemon RPC failure logging (redacted+throttled), and client insecure_http triage', async (t) => {
+  const prevRemoteOutbound = process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+  process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = '1';
+  t.after(() => {
+    if (prevRemoteOutbound === undefined) delete process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+    else process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = prevRemoteOutbound;
+  });
   const fs = await import('node:fs');
   const http = await import('node:http');
   const os = await import('node:os');
@@ -1593,6 +1599,12 @@ test('Thought AI allowInsecureHttp passthrough, daemon RPC failure logging (reda
 });
 
 test('Thought stream always-thinking models use reasoning_effort=low directly/via 400 fallback & mid-stream TimeoutError is preserved', async (t) => {
+  const prevRemoteOutbound = process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+  process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = '1';
+  t.after(() => {
+    if (prevRemoteOutbound === undefined) delete process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND;
+    else process.env.OBSIDIAN_PRISM_ALLOW_REMOTE_OUTBOUND = prevRemoteOutbound;
+  });
   const fs = await import('node:fs');
   const http = await import('node:http');
   const os = await import('node:os');

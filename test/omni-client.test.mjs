@@ -859,6 +859,7 @@ test('falls back to Redux sidePanelV2/setContent + setActiveTab when React Conte
 
 // ── 4. Right-Click Menu, Thought Code Chips, Composer @Mention & Aux Origin-Locked Sync ─
 test('right-clicking file pills & thought code chips opens native workbench tab, reveals, inserts @mention, and locks Aux postMessage origin', async () => {
+  const rpcRevealed = [];
   const env = createFakeDomEnvironment({
     onRpc(req) {
       if (req.action === 'getServerInfo') {
@@ -871,6 +872,13 @@ test('right-clicking file pills & thought code chips opens native workbench tab,
           absPath: '/projects/demo/assets/intro.mp4',
           relPath: 'assets/intro.mp4',
         };
+      }
+      if (req.action === 'revealInFolder') {
+        rpcRevealed.push(req.path);
+        if (String(req.path || '').includes('/.obsidian/')) {
+          return { ok: false, blocked: true, error: 'Blocked sensitive file' };
+        }
+        return { ok: true };
       }
       return { ok: true };
     },
@@ -932,7 +940,12 @@ test('right-clicking file pills & thought code chips opens native workbench tab,
   pill.dispatchEvent(new FakeEvent('contextmenu', { bubbles: true, cancelable: true }));
   document.querySelector('[data-omni-action="reveal-folder"]').click();
   await flushMicrotasks();
-  assert.equal(revealedFiles.length, 1);
+  assert.deepEqual(rpcRevealed, ['/projects/demo/assets/intro.mp4']);
+  assert.equal(revealedFiles.length, 0, 'revealFileInFolder must use guarded daemon RPC and never bypass via electronNative');
+
+  const deniedReveal = await client.openFile('/projects/demo/.obsidian/app.json', { mode: 'reveal' });
+  assert.equal(deniedReveal, false);
+  assert.equal(revealedFiles.length, 0, 'denied revealInFolder path must never invoke electronNative');
 
   pill.dispatchEvent(new FakeEvent('contextmenu', { bubbles: true, cancelable: true }));
   document.querySelector('[data-omni-action="copy-rel-path"]').click();
